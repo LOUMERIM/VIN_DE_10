@@ -1,0 +1,313 @@
+# Starts the title with the settings this fork is played with (README.md, "How to run it").
+#   scripts\play.ps1 -Exe <path of your own copy's executable>
+# -Console      console profile (series-x or series-s)
+# -Safe         without the newer, faster ways (the first thing to try when something is wrong)
+# -LowMemory    for 8 GB VRAM cards (disables texture pool, caps stage at 64 MB)
+# -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
+# -Build        target\diag (the default, the build all measurements are of) or target\release
+#               Light DRED is requested by default for diag and requires --features diagnostics.
+# -More         other settings: -More @{VICTORY_PANEL='1'}
+# GTAVILOW (docs/gtavilow/PHASES.md):
+# -Profile      low  (target\diag\victory.exe doctor says which fits): Series S, -LowMemory, the
+#                    no-mesh-shader path's settings (docs/WIN10-RDNA1.md) and the memory trims
+#                    imported for 16 GB PCs (docs/gtavilow/UPSTREAM.md)
+#               high: Series X, -RayTracing, -Fsr4K quality
+# -MemWatch     a CSV of memory every N seconds (1 by default) under D:\gtavilow-data\runs\<time>\
+#               (the temp folder without a D: drive); scripts\memwatch-report.ps1 reads it
+# The Agility SDK (shader model 6.6 on Windows 10): VICTORY_D3D12_AGILITY is kept from the window,
+# else the newest folder below 1.620 under .local\agility (see Find-Agility) is used.
+# Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [ValidateSet('series-x', 'series-s')][string]$Console,
+    [switch]$Safe,
+    [switch]$LowMemory,
+    [switch]$RayTracing,
+    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [ValidateSet('low', 'high')][string]$Profile,
+    [ValidateRange(0, 3600)][int]$MemWatch = 0,
+    # The D3D12 debug layer (diag builds): a refused command is named in the console. Slow.
+    [switch]$D3D12Debug,
+    [hashtable]$More = @{},
+    # Prints the settings and the command, and starts nothing.
+    [switch]$DryRun
+)
+# The newest Agility SDK folder holding D3D12Core.dll, named for its version: in the repository's
+# .local\agility first (machine-local, git-ignored), then %LOCALAPPDATA%\gtavilow\agility.
+# Versions from 1.620 on are passed over: with them the AMD driver on Windows 10 keeps no shader
+# cache (1.616.1 and 1.618.5 do), so every run compiles every pipeline again (D-035).
+# VICTORY_D3D12_AGILITY set in the window still picks any folder.
+function Find-Agility {
+    @((Join-Path $PSScriptRoot '..\.local\agility'), (Join-Path $env:LOCALAPPDATA 'gtavilow\agility')) |
+        ForEach-Object {
+            Get-ChildItem $_ -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -as [version] -and ($_.Name -as [version]) -lt [version]'1.620' } |
+                Sort-Object { $_.Name -as [version] } -Descending
+        } |
+        Where-Object { Test-Path (Join-Path $_.FullName 'D3D12Core.dll') } |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+if ($Profile -eq 'low') {
+    if (-not $Console) { $Console = 'series-s' }
+    $LowMemory = $true
+} elseif ($Profile -eq 'high') {
+    if (-not $Console) { $Console = 'series-x' }
+    $RayTracing = $true
+    if (-not $Fsr4K) { $Fsr4K = 'quality' }
+}
+$settings = @{
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+    VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
+    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
+}
+if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
+if ($Safe) {
+    $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
+} else {
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+}
+if ($LowMemory) {
+    $settings.VICTORY_TEXTURE_POOL = '0'
+    $settings.VICTORY_TEXTURE_STAGE_MB = '64'
+}
+if ($Profile -eq 'low') {
+    # No mesh shaders (Polaris, RDNA 1): the title's own upscaler, as docs/WIN10-RDNA1.md ran it.
+    # Textures' levels on demand (VICTORY_LEVELS_ON_DEMAND=1, also from that doc) are off since
+    # 2026-12-10 (D-050): host copies of the held levels instead, so that a texture with no room on
+    # the card is shown from its small levels (VICTORY_SMALL_WHEN_FULL) rather than black. In the
+    # corridor and common room after the cell, levels on demand left faces and arms black or white
+    # (a level without memory reads zeros, a texture with no room waits); without them every face
+    # and model was drawn, the card at ~6.5 GB and the PC's memory shared with it 4.3 GB against 5.6.
+    $settings.VICTORY_UPSCALER = '6'
+    $settings.VICTORY_LEVELS_ON_DEMAND = '0'
+    # 16 GB of RAM: windows' CPU side in plain memory (avatarmanz#281), empty texture blocks by the
+    # card's headroom (#285), idle host lists none took let go after 10 s (belobug#372), long driver
+    # compiles bounded at first use too (avatarmanz#164). The RAM-band trims (#476) are on by default.
+    $settings.VICTORY_WINDOW_PLAIN = '1'
+    $settings.VICTORY_SPARES_BY_HEADROOM = '1'
+    $settings.VICTORY_LIST_IDLE_TRIM_S = '10'
+    $settings.VICTORY_PIPELINE_LOW_MEMORY = '1'
+    # Series S levels its render targets off near 1.3 GB, so the default 3072 MB kept for them is never
+    # given back (~1.75 GB of the card held for the whole run); 1536 is released within a minute
+    # (trustno1-coder/VIctory-NVIDIA#196, Aggjeau).
+    $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536'
+    # Windows of title memory outside buffers on the card, with title memory itself as their CPU
+    # side: in the world's load they came to 3.5 GB of the PC memory shared with the card, whose
+    # budget (half the RAM, 7.46 GB) ran out (0x8007000E, run of 2026-11-28 12:29) while 2.8 GB of
+    # the card were free. Windows go there while the card is under 80% of its budget; the rest stay
+    # in shared memory as before. (VICTORY_WINDOW_PLAIN above only counts for windows on the card.)
+    $settings.VICTORY_CARD_WINDOWS_MB = '3584'
+    $settings.VICTORY_WINDOW_IN_TITLE = '1'
+    # Every title buffer's copy on the card (not only those of 16 MiB or more, the default under 12 GB):
+    # shaders read them from the card's memory and the card, not the CPU, looks for what they wrote.
+    # The CPU snapshotted ~217 MB of copies a frame for that (25 ms of the submitting thread); with
+    # them on the card, 6.50 and 6.57 fps in the world against 5.15-5.56 (2026-12-05, D-037), the card
+    # ~70 MB fuller. As the other forks run it (fxceless c36971b2).
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    $settings.VICTORY_CARD_BUFFERS_MB = '1024'
+    # Mesh dispatches run as compute (no mesh shaders here: ~3,000 indirect and ~350 direct a frame in
+    # the world, ~1.2 groups each) held in runs while the title only sets pipelines and roots between
+    # them: the conversion passes, one wait, the compute passes, one wait, the draws, one wait. Alone,
+    # each call made the card wait three times. 6.94 and 6.72 fps in the world against 4.71 and 4.72
+    # (2026-12-05, D-039).
+    $settings.VICTORY_MESH_RUN = '1'
+    # Textures' staging buffers cut from 64 MiB blocks used again, though -LowMemory keeps textures
+    # out of blocks: one upload buffer per texture made 26,711 in the world's load (14.2 GB), which
+    # the driver cuts from 32 MB chunks of its own that it keeps (4.5 GB of write-combined pages,
+    # 2.8 GB of them in RAM), and the title's memory was paged out (runs of 2026-11-28 13:39, 15:28).
+    $settings.VICTORY_STAGING_POOL = '1'
+    # Host lists that have run, and objects let go, wait 16 submissions instead of 64 before they are
+    # reset or dropped (what the upstream's residency mode picks for PCs of 32 GB or less): ~1,050
+    # lists alive in the world's load instead of ~1,740, and their allocators live in the PC's memory
+    # shared with the card. With 64 that memory went past its budget, 7,671 of 7,463 MB, and a host
+    # list could not close for want of memory (0x8007000E, run of 2026-11-28 21:32). (The device hangs
+    # of 20:16 and 20:53 came with 16 and with 64 alike, at one draw: not this setting.)
+    # 8 from 2026-11-29: batch runs with the profile as it is, frames in the first 8 minutes of the world's
+    # load, 16 gave 790 and 820, 8 gave 1,107 and 1,089, no device loss in two runs of 12 minutes. If a device
+    # loss with a page fault comes back (as on 2026-11-25), -More @{VICTORY_BURY_LAG='16'}.
+    $settings.VICTORY_BURY_LAG = '8'
+    # (VICTORY_LIST_POOL_MOST=512, the idle pool kept from shrinking as the PC's memory shared with the
+    # card fills, was tried in the run of 2026-11-28 21:20: that memory went past its budget, 7,708 of
+    # 7,463 MB, and a host list could not close for want of memory (0x8007000E) three minutes in. The
+    # pool's shrinking is what keeps the load alive; the churn of lists made anew is its price.)
+    # A title list gives its host list up when it is submitted and takes one from the pool when it records
+    # again, instead of keeping one (with its allocators' memory) all the time. Tried 2026-11-28 with the
+    # pool shrunk (lists made doubled); with the pool at 256 where the world runs (D-042), 2026-12-06:
+    # ~950 host lists alive instead of ~1,250, the shared memory ~5.2-5.3 GB instead of ~5.85, RAM free
+    # ~1.85-2.0 GB instead of ~1.1 (late256-k at the base, fps the same; late-cut-k at the best cut, 9.99 fps).
+    # -More @{VICTORY_LIST_HOST_LATE='0'} keeps a host list on every title list again.
+    $settings.VICTORY_LIST_HOST_LATE = '1'
+    # The title's 6.1 GiB of physical pages in sections of 16 MiB, not one section with views by the
+    # hundred thousand: what moves a section's pages (trimming, which a 16 GB PC does all the time)
+    # walks its views under the section's lock. ProjectLeonida/mandy's launcher sets 16 (mapping holds
+    # 43 -> 9 ms a frame there); here the load spent 9.7 s of kernel time a frame (run of 2026-11-28 18:16).
+    # 256 MiB since 2026-12-01 (D-030): frames in the first 8 minutes of the world's load 1,210 and 1,168
+    # against 1,054-1,180 with 16 MiB, 1,101 with 64, 1,046 with 512 (with the write-combined switch below);
+    # the same size victory-amd#48 found best on an RX 7900 XTX.
+    $settings.VICTORY_SECTION_MB = '256'
+    # What shaders write into copies of write-combined title memory stays on the card, not copied back
+    # (D-031): the title's CPU writes that memory and does not read it. Batch of 2026-12-01: 3.50 and 4.23
+    # fps in the world alone, 3.42 / 4.43 / 3.50 with 256 MiB sections, against 3.16 for the baseline and
+    # 3.3-3.4 before; victory-amd#12: copy-back 41 -> 10 ms a frame. Risk: a CPU reader of those bytes sees
+    # older ones (look for wrong pictures). -More @{VICTORY_WC_NO_BACK=''} copies them back again.
+    $settings.VICTORY_WC_NO_BACK = '1'
+    # ...except writes declared on ranges under 64 KiB (D-040): a page the CPU writes goes up whole and took
+    # back a small value shaders wrote beside it, and one of the two scene textures came out black in ~10 %
+    # of its frames (the black blink). Copied back: 0 black of 1,191 and 7.09 fps (wcsmall-pop-k) against
+    # 0 of 1,010 and 6.16 with the whole copy-back; ~800 ranges, ~13 MB a frame. Without the pop watch, 7.15
+    # fps against 7.01 before and 6.57 with the whole copy-back (wcsmall-k, wc-base-k, wcback-k).
+    $settings.VICTORY_WC_BACK_BELOW = '64'
+    # A host list whose Close fails (an invalid command; the intermittent fault of STATE item 47, three of ~30 runs
+    # on 2026-12-06, at the world's first frames) is left out of its submission and the game goes on, instead of
+    # ending. A frame (or a texture it wrote) may come out wrong. -More @{VICTORY_SURVIVE_BAD_LISTS='0'}: ends again.
+    $settings.VICTORY_SURVIVE_BAD_LISTS = '1'
+    # 64 MB of send memory kept spare between submissions (write-combined, in the PC's memory shared with
+    # the card). On 2026-11-28/29, with the shared memory at its edge, none was kept (768 gave 291-446
+    # frames in the first 8 minutes of the world's load and one run out of memory, 256 gave 535 and 473,
+    # none 773 and 756). On 2026-12-06 the late host lists gave ~0.6 GB of it back, and send buffers are
+    # made from 1 MiB (8 before): made anew each time, 77 MB a frame of new pages took the submitting
+    # thread ~20 ms a frame; with 64 MB spare it takes 2.5 ms, 9.99 -> 11.29 fps at the best cut
+    # (late-cut-k, spare64-cut-k), the shared memory the same. -More @{VICTORY_SEND_SPARE_MB='0'}: none.
+    $settings.VICTORY_SEND_SPARE_MB = '64'
+    # A full-screen pass (three vertices, one instance) whose pixel shader hangs the RX 580 a minute or two
+    # after it first draws, device hung (887A0006) with no page fault, in every run that reached it on
+    # 2026-11-28; with it skipped, or with a stub pixel shader in its place, runs went 9 minutes on. It reads
+    # three textures, a constant buffer and two samplers it picks from the heap by indices the title gives.
+    # It was skipped from then (some effect missing meanwhile); diagnostics builds only.
+    # With TdrDelay at 10 s (2026-12-01) one run drew it 9.5 minutes with no hang, the next hung 48 s in
+    # (887A0006 again): not only Windows' 2 s timeout, a real hang now and then.
+    # Drawn again since 2026-12-07 (D-044): it drew 8 to 9.5 minutes with no hang in each of five runs at
+    # 960x540 and four at 1920x1080, three of those at the base's frame rate (8.40-8.73 against
+    # 8.45-8.76 fps); the fourth ran at 6.45 with 145 more draws a frame and the card's memory at its
+    # budget, which no run with it skipped has shown. -More @{VICTORY_SKIP_PIPELINES='c3878e7eee5ae6e5'}
+    # skips it again.
+    # Five compute pipelines the intro binds together (dc33a831d92addd1, 6c4160eab4a573bb, 13dfdd3b1136e407,
+    # b68f0931f1f47e61, 95988cc1e16f1d89): the frame of their first use ended the run with "a host command
+    # list did not close" (0x80004005) when they were ready by then, 2 of 3 runs on 2026-12-05, and they were
+    # skipped (D-036). Drawn again since 2026-12-07 (D-045): eight runs drew them (five at 960x540, three at
+    # 1920x1080) and every one reached the world with no "did not close", the base at 8.67-8.77 fps.
+    # Nothing is skipped now; -More @{VICTORY_SKIP_PIPELINES='<16-digit hashes, comma-separated>'} skips.
+    # The console's float forms in the cheaper exact ones of the RDNA hosts (D-046): the legacy product
+    # (0 times anything is 0) with one comparison instead of two and an `or`, the host's maximum and
+    # minimum, med3 of constants as a minimum of a maximum; exact but for the sign of a zero. -1 to -28 %
+    # of the instructions of the heaviest compute programs (22f49712 -28 %, 512416d9 -11 %); in the game
+    # 9.24-9.40 fps against 8.67-8.77 (2026-12-08, four runs each). On 2026-12-06 it moved nothing, while
+    # the card's time went to 7a071f90's and 39f0e9ae's spills (D-043 fixed them). A new translation key:
+    # the first run after a change translates and compiles again. -More @{VICTORY_GCN_FLOAT='0'}: as before.
+    # And the legacy product as a plain one (bit 16, D-049, chosen by the user on 2026-12-09): not exact,
+    # NaN where the console gives 0 (one factor an infinity or NaN, the other 0), +7 % in the world (10.00
+    # fps against 9.33 from the same saves, 2026-12-08), the same frames with no black spots or flashes.
+    # -More @{VICTORY_GCN_FLOAT='7'}: the exact form (if something on screen goes black or flickers).
+    $settings.VICTORY_GCN_FLOAT = '23'
+    # (On by default in every profile since 2026-11-29, ported from foxhound: VICTORY_PRELUDE_POOL, host
+    # lists give their prelude back at reset; VICTORY_ROOM_REAL, no new textures with the card's memory
+    # within 256 MB of its budget. -More @{VICTORY_PRELUDE_POOL='0'} or @{VICTORY_ROOM_REAL='0'}: as before.)
+    # (VICTORY_TEXTURE_MAX=512 was tried here in the run of 2026-11-28 16:23: host textures stayed at
+    # 3.0 GB, ~180 KB each, since most of the title's are small already. Left at its default.)
+    # (VICTORY_ALLOCATOR_TRIM was tried here in the run of 2026-11-28 13:39: 9,086 allocators taken
+    # anew and the write-combined pages did not move, so they are not the allocators'. Left off.)
+    # The title's hang watchdog (a thread of its own) ends the run with a write to address 0 at
+    # title+0x23cf683 when its main loop has not ticked for 30 s, which the world's load does on a
+    # 16 GB PC (runs of 2026-11-28 11:25 and 11:30, docs/gtavilow/MEASUREMENTS.md). The tick is the
+    # byte at title+0x71b6331 (the watchdog tests bit 0, starts its 30 s again and clears it);
+    # VICTORY_POKE sets it twice a second. For this executable's image only (v1.0.2.1, image hash
+    # b99f876b...): another build has it elsewhere. -More @{VICTORY_POKE=''} turns it off.
+    $settings.VICTORY_POKE = '71b6331:01'
+}
+if ($D3D12Debug) { $settings.VICTORY_D3D12_DEBUG = '1' }
+if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+# Every run gets a folder: its console (console.txt) and, with -MemWatch, its memory.
+$root = if (Test-Path 'D:\') { 'D:\gtavilow-data\runs' } else { Join-Path $env:TEMP 'gtavilow-runs' }
+$runDir = Join-Path $root (Get-Date -Format 'yyyyMMdd-HHmmss')
+if (-not $DryRun) { New-Item -ItemType Directory -Force $runDir | Out-Null }
+if ($MemWatch -gt 0) {
+    $settings.VICTORY_MEMWATCH = "$MemWatch"
+    $settings.VICTORY_MEMWATCH_FILE = Join-Path $runDir 'memwatch.csv'
+    Write-Host "Memory watch: $($settings.VICTORY_MEMWATCH_FILE)"
+}
+foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# An empty value in -More removes the setting (VICTORY_POKE='' leaves the title's watchdog alone).
+foreach ($k in @($settings.Keys)) { if ($settings[$k] -eq '') { $settings.Remove($k) } }
+
+# -More @{VICTORY_BUILD_DIR='<name>'} runs target\<name>\victory.exe instead of -Build's: an A/B of two
+# builds from a batch plan, which sets only VICTORY_* values (a copy of the other build put there).
+$buildDir = $Build
+if ($settings.ContainsKey('VICTORY_BUILD_DIR')) {
+    if ($settings.VICTORY_BUILD_DIR -notmatch '^[a-z0-9-]{1,40}$') { Write-Host "VICTORY_BUILD_DIR: a folder name under target\, letters, digits and '-'"; exit 1 }
+    $buildDir = $settings.VICTORY_BUILD_DIR
+    $settings.Remove('VICTORY_BUILD_DIR')
+}
+$victory = Join-Path $PSScriptRoot "..\target\$buildDir\victory.exe"
+# -More @{VICTORY_SAVES_FROM='<folder>'} puts the title's saves back to a copy before the run. Since the saves
+# work (D-047) each run goes on from the last one's autosave (the Player container is written every run), so
+# the world a run starts in can drift; runs to compare start from the same saves. The folder is a copy of the
+# saves root taken between runs (D:\gtavilow-data\saves-*, outside the repository). The saves as they were go
+# to D:\gtavilow-data\saves-last\<this run's folder name> first, the last 20 kept: with one copy replaced each
+# time, a run started twice in a row (a batch stopped and started again) copied the restored saves over the
+# player's own and they were lost (2026-12-09).
+if ($settings.ContainsKey('VICTORY_SAVES_FROM')) {
+    $from = $settings.VICTORY_SAVES_FROM
+    $settings.Remove('VICTORY_SAVES_FROM')
+    $saves = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A\saves'
+    if (-not (Test-Path (Join-Path $from '0009000000000001'))) { Write-Host "VICTORY_SAVES_FROM: no saves in $from"; exit 1 }
+    $aside = Join-Path 'D:\gtavilow-data\saves-last' (Split-Path $runDir -Leaf)
+    if ($DryRun) {
+        "saves: $from -> $saves (the old ones to $aside)"
+    } else {
+        robocopy $saves $aside /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { Write-Host "VICTORY_SAVES_FROM: the saves were not copied aside ($LASTEXITCODE)"; exit 1 }
+        Get-ChildItem 'D:\gtavilow-data\saves-last' -Directory | Where-Object Name -match '^\d{8}-\d{6}$' |
+            Sort-Object Name -Descending | Select-Object -Skip 20 | Remove-Item -Recurse -Force
+        robocopy $from $saves /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { Write-Host "VICTORY_SAVES_FROM: the saves were not put back ($LASTEXITCODE)"; exit 1 }
+        Write-Host "Saves from $from"
+    }
+}
+if ($DryRun) {
+    $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "{0}={1}" -f $_.Name, $_.Value }
+    $agilityDir = if ($env:VICTORY_D3D12_AGILITY) { $env:VICTORY_D3D12_AGILITY } else { Find-Agility }
+    "VICTORY_D3D12_AGILITY=$agilityDir"
+    $consoleArg = if ($Console) { " --console $($Console.ToLowerInvariant())" } else { '' }
+    "$victory run $Exe$consoleArg --execute"
+    exit 0
+}
+if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
+if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+# (Other settings left over in this window go; where your files are stays.)
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_D3D12_AGILITY'
+if (-not $env:VICTORY_D3D12_AGILITY) { $env:VICTORY_D3D12_AGILITY = Find-Agility }
+if ($env:VICTORY_D3D12_AGILITY) {
+    Write-Host "Agility SDK: $env:VICTORY_D3D12_AGILITY"
+} else {
+    Write-Host "No Agility SDK found (.local\agility\<version>\D3D12Core.dll): on Windows 10 the title gets shader model 6.5 and cannot run."
+}
+$inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
+foreach ($entry in $inherited) { Remove-Item "Env:$($entry.Name)" }
+foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+$discarded = $inherited | Where-Object {
+    $_.Name -notin $More.Keys -and -not $_.Value.Equals([Environment]::GetEnvironmentVariable($_.Name))
+} | Sort-Object Name
+if ($discarded) {
+    Write-Host "Discarded inherited values for $($discarded.Name -join ', '). Use -More to pass them explicitly."
+}
+$Exe = (Resolve-Path $Exe).Path
+$runArgs = @('run', $Exe)
+if ($Console) { $runArgs += @('--console', $Console.ToLowerInvariant()) }
+$runArgs += '--execute'
+Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
+# (Not $console: PowerShell names are case-blind, and -Console allows only series-x or series-s.)
+$consoleLog = Join-Path $runDir 'console.txt'
+Write-Host "Console: $consoleLog"
+# PowerShell 5.1 hands native stderr lines over as error records: kept as their text, and a
+# profile's $ErrorActionPreference = 'Stop' does not end the capture.
+$ErrorActionPreference = 'Continue'
+try {
+    & $victory @runArgs 2>&1 |
+        ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } |
+        Tee-Object -FilePath $consoleLog
+} finally { Pop-Location }
+Write-Host "Run folder: $runDir (send it to Claude)"

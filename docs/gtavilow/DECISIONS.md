@@ -1,0 +1,420 @@
+# Decisões
+
+Formato: ID, data, decisão, motivo e alternativa descartada.
+
+**D-001 (2026-11-27). Base = avatarmanz/VIctory-7900XTX `main` (`014d52de`).**
+Contém o Belobug `rx9070xt` (`cd8dfc06`); `git merge-base --is-ancestor` retornou 0. Diferença
+entre os dois: +3 arquivos de RT (`port_rt.rs`, `host/rtbench.rs`, `host/rtstamps.rs`) e 15 arquivos
+alterados. A unificação real acontece nos PRs da comunidade (Fase 1). Descartada: base no Belobug,
+porque é um subconjunto.
+
+**D-002 (2026-11-27). Metas do low em escada:** boot → mundo estável sem erro visual → 20 fps →
+30 fps. 60 fps reais é meta de longo prazo, medida em toda fase, mas não bloqueia. Motivo: o
+melhor PC medido (7900 XTX, i9-12900K, 64 GB) faz 22–25 fps, e o título é feito para 30 fps.
+
+**D-003 (2026-11-27). Hardware fixo.** Sem upgrade. Todo fallback (mesh→compute, 4 GB de VRAM,
+16 GB de RAM) é trabalho obrigatório.
+
+**D-004 (2026-11-27). Repo em `%USERPROFILE%\Documents\GTAVILOW` (NVMe) + GitHub privado.**
+Capturas, logs longos e CSVs do memwatch ficam em `D:\gtavilow-data\`. Descartado: build no HD USB (lento).
+
+**D-005 (2026-11-27). O Claude não executa o executável do título.** O título roda nativo,
+dentro do processo, e o exe disponível veio de uma fonte não confiável. O usuário roda o jogo
+(com conta padrão, sem admin, e a saída de rede do `victory.exe` bloqueada no firewall).
+O Claude trabalha com build, testes, logs e `victory replay`.
+
+**D-006 (2026-11-27). Medições em Markdown (`MEASUREMENTS.md`), não CSV.** A allowlist de
+`xtask/src/policy.rs` não tem `.csv`, e afrouxar a guarda de assets não vale a pena. CSVs brutos
+ficam fora do repo.
+
+**D-008 (2026-11-27). Toolchain sem administrador.** O VS Build Tools pede UAC, e o aviso
+expirou sem ninguém para aceitar (código 1602). Os mesmos componentes da Microsoft (MSVC 14.44.35207,
+Windows SDK 10.0.26100) foram extraídos por usuário em `%LOCALAPPDATA%\gtavilow\msvc`, a partir do
+manifesto oficial do VS 2022, com SHA-256 conferido (1,5 GB). Para usar: `. "$env:LOCALAPPDATA\gtavilow\msvc-env.ps1"`
+antes do cargo. Se o usuário instalar o Build Tools depois, o cargo passa a achá-lo sozinho e a pasta
+pode ser apagada.
+
+**D-009 (2026-11-27). A RX 580 do projeto tem 8 GB, não 4.** O D3D12 reporta 8135 MiB dedicados e um
+orçamento de 7367 MiB. O WMI trunca o `AdapterRAM` em 4 GB. O alvo de VRAM do low passa a ser
+"8 GB com orçamento de ~7,3 GB": a VRAM deixa de ser o gargalo principal, que agora são o RAM/commit
+e o CPU.
+
+**D-010 (2026-11-27). Win10 + sem mesh pelo avatarmanz#459.** É o caminho mais completo: Agility via
+`ID3D12SDKConfiguration1` em tempo de execução, mesh→compute e sampler spaces por estágio. Foi testado
+no mesmo Windows 10 19045 com uma RX 5700. Descartados #165/#426/#360 (exportar `D3D12SDKVersion` do
+exe ou baixar o SDK pelo xtask). Agility 1.620.2 do nuget.org (hash SHA-512 do NuGet e Authenticode
+da Microsoft conferidos), fora do repo.
+
+**D-011 (2026-11-27). `docs/gtavilow/` fica fora do teste `documented_switches_are_read`.** As notas
+de planejamento citam switches de PRs ainda não importados e switches a escrever. O teste continua
+valendo para o resto da documentação.
+
+**D-013 (2026-11-28). Tudo o que o usuário precisa usar fica dentro do repositório, em `.local\` (ignorado pelo git).**
+As ferramentas do Claude rodam numa sandbox: o que ele grava fora das pastas da sessão (como
+`%LOCALAPPDATA%\gtavilow`) não aparece para o usuário. A primeira rodada do jogo saiu sem o Agility
+(SM 6.5) e crashou depois de 186 frames. Agora: Agility em `.local\agility\<versão>\` (o `play.ps1`
+procura lá primeiro), cópia do `msvc-env.ps1` em `.local\`, e cada rodada grava `console.txt` ao lado
+do `memwatch.csv` (a pasta de rodadas fica em `D:\`, gravada pelo processo do usuário e legível pelo Claude).
+
+**D-054 (2026-12-12). O renderer port 2 e o port RT ficam desligados; o custo fixo de cada envio não tem um alvo
+único.** Medido no corte (MEASUREMENTS, 12/12), alternado: `VICTORY_PORT_DESCRIPTORS=1` deu 11,60/11,66 contra 11,59 fps,
+e `VICTORY_PORT_RT=1` 11,25/11,44 contra 11,65/11,50. Os envios que esperam ~50 ms por todos os voos (0,15–0,31 por
+quadro, uma cópia no anel de constantes na mesma lista que o fill que o lê) continuam recusados com o port RT: o fill não
+passa pelas condições de tirar os bytes da origem. A preparação de um envio está espalhada (refreshes 13 ms, heaps 10,
+passos na placa 8, cópias na placa 8, write watch 7, bytes sob voos 6), e a placa já trabalha ~86 % do quadro, então o
+ganho máximo deste lado no corte é ~14 %. Adiado: portar o `cold_skip` do VODKA. Ele ataca a volta pelas páginas dos
+refreshes (7,5 GB por quadro olhados e achados iguais), mas não foi medido quanto dos 13 ms ela é: a nossa conta já anda
+só pelas páginas anotadas. O ganho maior está no trabalho da própria placa (fila de compute, fallback de mesh, custo dos
+shaders).
+
+**D-053 (2026-12-11). O envio por partes do VODKA fica como switch desligado (`VICTORY_SPLIT_SEND`); o
+`VICTORY_JOIN_PARTS` fica em 8.** Medido no corte (MEASUREMENTS, 11/12), alternado: juntar 8, 4 ou 1 parte deu 11,50,
+11,62 e 11,50 fps, e cortar todo envio pesado em dois (modo 3, 6 de ~15 envios por quadro) deu 11,46 contra 11,50 com o
+`Present` rápido e 10,42 contra 10,35 com ele lento. A placa fica parada ~11 ms por quadro atrás da thread de envio em todos:
+ela termina um envio no meio da preparação do seguinte, e essa preparação tem um custo fixo por envio (write watch, cópias
+de bytes do título, atualização na frente) que cortar não reduz. O código fica: o modo 3 e a contagem da linha do quadro
+(envios olhados, com a placa parada, pesados) servem para medir de novo quando a preparação ficar mais barata.
+Descartado: fazer o modo 3 padrão (sem ganho, e mais chamadas ao `ExecuteCommandLists`). Próximo alvo, se for esse lado:
+o custo fixo de cada envio, não o tamanho dos grupos.
+
+**D-052 (2026-12-11). Das ideias do VODKA: threads de lista em metade das CPUs lógicas; o build, o tearing, o
+`Present` à parte e os subnormais ficam como estão; a densidade da rua fica com o usuário.** Medido no corte
+(MEASUREMENTS, 11/12), alternado:
+- **Threads de lista:** 6 deram 11,55 fps, 4 11,45, 8 (o padrão de antes) 11,25 e 10 10,80; com mais threads, o mesmo
+  trabalho custa mais CPU. O padrão passa a metade das CPUs lógicas (6 no Ryzen 5 4500), como no VODKA `225e47f8a`.
+- **Build:** `release` (LTO "thin") +0,7 %, LTO "fat" + `x86-64-v3` +1,3 %, dentro do ruído; o `diag` continua o build
+  de medir e de jogar. Descartado por ora: PGO e mimalloc, que o VODKA usa numa máquina em que a CPU limita; aqui a
+  cadeia passa pelo driver, pelo kernel e pela placa.
+- **Tearing** (`VICTORY_TEARING`): o estado lento do `Present` (~14 ms) é o DWM compondo a tela, com outra janela por
+  cima do jogo ou o jogo sem o foco. Com a tela composta, o Windows não deixa rasgar: 10,05 fps contra 10,30. Fica
+  desligado, como switch.
+- **`Present` numa thread própria** (`VICTORY_PRESENT_ASIDE`): neutro com o jogo sozinho na tela, +2 % (ruído) com uma
+  janela por cima. Fica desligado.
+- **Subnormais zerados nas threads do título** (`VICTORY_FLUSH_DENORMALS`): +1 %, ruído. Fica desligado.
+- **Densidade de pessoas e carros** (`VICTORY_CROWD`/`VICTORY_TRAFFIC` a 0,5): +4 % (11,71 contra 11,26), com menos
+  gente e carros na rua. É uma troca de qualidade: entra no perfil low só se o usuário quiser.
+
+**D-051 (2026-12-10). As contagens de registradores do RGA não bastam para mexer no tradutor: só o jogo decide.**
+O RGA compila o nosso DXIL com o compilador da AMD para gfx900 (Vega), não com o do driver da RX 580 (gfx803), que nada
+mostra. Ler da primeira lane as cargas escalares (`VICTORY_SGPR_FIRST`, com uma análise de divergência que só as deixa
+onde o valor é o mesmo em todas as lanes) tira 14–37 VGPRs de nove programas no RGA e dá mais ondas a três; no jogo, em
+oito rodadas alternadas, nenhum trecho muda (o do `13698681` e do `5aaa5696` fica em 4,45–4,57 ms dos dois lados) e o
+fps fica no ruído. O código ficou fora (branch local `exp/sgpr-first`, `e3a91aa1`, com os testes). Daqui em diante, uma
+mudança no tradutor guiada pelo RGA vai ao jogo (medidor de trechos, rodadas alternadas) antes de crescer.
+
+**D-050 (2026-12-10). O perfil low deixa os níveis de textura sob demanda e usa os níveis pequenos quando falta lugar.**
+`VICTORY_LEVELS_ON_DEMAND=1` vinha do `docs/WIN10-RDNA1.md` (placas sem mesh shaders), sem medição nossa. Com ele, um
+nível sem memória lê zeros e uma textura sem lugar espera: na cena do corredor e do refeitório, rostos e braços pretos
+ou brancos, texturas que vêm e vão. Sem ele, as cópias dos níveis guardados (`held_only`) e o porte do nvidia
+`38b983ea2` (`VICTORY_SMALL_WHEN_FULL`: os níveis pequenos de uma textura sem lugar, borrados até crescer) desenham todos
+os rostos e modelos (`small-k`, `d050-k`), com a placa em ~6,4–6,5 GB e a memória compartilhada mais baixa (4,3–5,3 GB
+contra 5,6). Volta com `-More @{VICTORY_LEVELS_ON_DEMAND='1'}`. Descartado: subir a linha da fila de texturas para 95 %
+(mais texturas, ainda trocadas e pretas).
+
+**D-049 (2026-12-09). O perfil low usa o produto legacy simples (`VICTORY_GCN_FLOAT=23`), por escolha do usuário.**
+Não é exato: onde um fator é infinito ou NaN e o outro é 0, dá NaN onde o console dá 0. Mede +7 % no mundo (10,00 fps
+contra 9,33, mesmos saves e período, 08/12), e os mesmos quadros capturados dos dois lados não mostram ponto preto nem
+clarão, com a mesma luz. A forma exata mais barata já tinha sido esgotada (D-046, as formas de três operações e
+"domada", MEASUREMENTS de 08/12): o resto do custo só sai assim. Visto só na cela; se algo ficar preto ou piscar
+noutra cena, `-More @{VICTORY_GCN_FLOAT='7'}` volta à forma exata (uma chave nova: a primeira rodada compila).
+
+**D-048 (2026-12-08). Rodadas só se comparam alternadas, no mesmo período, e nada pesado roda no PC durante elas.**
+No mesmo dia, com o mesmo exe e os mesmos saves, a base foi de ~9,3 fps (madrugada) a ~8,45 (09:00–11:40) e de volta a
+~9,35 (12:00): rodadas seguidas concordam a 0,1 fps, mas o nível anda com o estado do PC. E builds, RGA ou testes
+rodando junto tiram de 0,6 a 1,9 fps (`lat-w`, os A/B de barreiras de 08/12). Por isso: A e B alternados (A B A B), as
+bases do mesmo período, e compilação só fora da janela medida (de 4 a 8 min depois da carga). O `play.ps1` ganhou
+`VICTORY_SAVES_FROM` para partir sempre dos mesmos saves; o estado do save não mudou o fps (os de 04:30 deram o mesmo),
+mas fica disponível. Descartado: comparar com bases de outra hora, como vinha sendo feito.
+
+**D-047 (2026-12-08). A correção do save entra, e a base de fps passa a ser a do título que vê os próprios saves.**
+Portada de fxceless (`0438a1b7`, PRs 253 e 307 do VIctory-NVIDIA) em `63b0c7f0`, com `27497dcf`. Sem ela, uma versão
+antiga vazia que não saía escondia os contêineres `Player` (desde 05/12) e `SettingsProfileSettings` (desde 07/12): o
+título começava como um perfil novo e ~1 de 3 rodadas parava no save. Com ela, o mundo carrega aos 85–166 s e as
+rodadas fazem 9,13–9,47 fps (cinco medidas, as seis chegaram ao mundo), o nível de antes. A cena aparece desenhada de outro jeito (as configurações
+gravadas em 07/12), então só se compara dentro do fluxo novo. Saves de antes em
+`D:\gtavilow-data\saves-backup-20261208-0430`. Descartada: manter o fluxo de perfil novo para não mudar a base, porque
+era um defeito e custava rodadas.
+
+**D-046 (2026-12-08). O perfil low usa as formas de float baratas e exatas da RDNA também na RX 580**
+(`VICTORY_GCN_FLOAT=7`: o produto legacy com uma comparação, o máximo e o mínimo do host, o med3 de constantes; exatas
+menos o sinal de um zero). No jogo, 9,24–9,40 fps contra 8,67–8,77 (quatro rodadas de cada lado, +7 %). Em 06/12 não
+mudavam o fps porque o tempo da placa ia para o derrame que a D-043 corrigiu. `-More @{VICTORY_GCN_FLOAT='0'}` volta ao
+de antes. Descartada: a forma não exata (`=23`, todo produto legacy como produto simples), que tira mais instruções mas
+dá NaN onde o console dá 0.
+
+**D-045 (2026-12-07). O perfil low volta a desenhar os cinco compute da introdução** (os da D-036; agora nenhum
+pipeline é pulado). Oito rodadas os desenharam (cinco de corte a 960x540, três da base a 1920x1080, a 8,67–8,77 fps) e
+todas chegaram ao mundo sem "did not close"; em 05/12, 2 de 3 caíam. `-More @{VICTORY_SKIP_PIPELINES='<hashes>'}`
+volta a pular.
+
+**D-044 (2026-12-07). O perfil low volta a desenhar o c3878** (o passe de tela cheia da D-027). Ele não travou em
+nenhuma das nove rodadas que o desenharam (cinco a 960x540, quatro a 1920x1080, 8 a 9,5 min cada), e três das quatro a
+1920x1080 ficaram no fps da base (8,40–8,73 contra 8,45–8,76). Desenhá-lo devolve um efeito que faltava (a meta da
+D-002 põe "mundo sem erro visual" antes do fps). A quarta deu 6,45 com 145 draws a mais e a VRAM no orçamento: se isso
+voltar, é ele o primeiro suspeito. `-More @{VICTORY_SKIP_PIPELINES='c3878e7eee5ae6e5,...'}` (com os cinco da D-036)
+volta a pulá-lo. Não se sabe o que mudou desde 01/12: driver novo (03/12), Agility 1.618.5 e várias versões do tradutor.
+
+**D-043 (2026-12-07). O limite de voltas dos laços sai pela saída do próprio laço** (`VICTORY_LIMIT_EXIT`, ligado;
+`=0` volta ao de antes e entra na chave do cache). O tradutor conta as voltas de todo laço (4 096 no compute) para não
+travar a placa. Num laço que volta sem condição, o estouro saía por um `ret` de dentro do laço, e essa segunda saída
+divergente fazia o compilador da AMD derramar centenas de valores em volta do laço (`7a071f90` 3,9 KB por lane →
+1,2 KB; `9c15f00b` 3,3 KB → 0). Agora a contagem vai para o desvio que leva ao bloco de volta, e a lane que estoura
+segue depois do laço: tão errado quanto retornar, e tão limitado. **No jogo: base 6,7 → 8,6 fps (+28 %).**
+Descartados: tirar os contadores (derramaria ainda menos, mas um laço que espera dados que não chegam travaria a
+placa) e um bloco de `ret` por laço (igual a antes).
+
+**D-042 (2026-12-06). O pool de listas ociosas do host guarda 256 na faixa de memória em que o mundo roda.** Entre 70
+e 86 % do orçamento da memória compartilhada (o mundo fica em ~82 %) o pool guardava 96 listas; ~190 voltam de uma vez
+a cada quadro, então ~50 por quadro eram destruídas e feitas de novo (alocadores, orçamentos de indiretos, uma espera
+pelo mapeamento de cada buffer novo). Num perfil de amostras (`prof-k`) isso era ~8 % da CPU do processo e ~1/4 da
+thread de envio. Com 256 (`pool256-k`): 0,6 listas feitas por quadro e a memória compartilhada no mesmo nível. **A/B na
+mesma rodada no corte melhor (`cutpool-ab-k`): 8,5 → 9,8 fps (+16 %), mediana do quadro 98 → 87 ms**; na base a placa
+é o limite e o fps não muda. O pool também só volta a crescer 3 pontos abaixo de onde encolheu (na carga ele alternava
+entre 96 e 32 várias vezes por segundo). Acima de 86 % ele continua encolhendo (32, depois 0): é o que protege a carga.
+`VICTORY_LIST_POOL_MID=96` volta ao de antes. Com o pool assim, o perfil low passa a usar `VICTORY_LIST_HOST_LATE=1`
+(a lista do título larga a do host ao ser submetida): ~950 listas vivas em vez de ~1 250, ~700 MB a menos de memória
+compartilhada e ~2 GB de RAM livres (`late256-k`, `late-cut-k`: 9,99 fps no corte). Descartado: o pool fixo em 512 (`VICTORY_LIST_POOL_MOST`), que estourou a
+memória compartilhada na carga em 28/11.
+
+**D-041 (2026-12-06). Metas de uso da máquina, pedidas pelo usuário.** A VRAM pode ir até 95% do orçamento (hoje
+~86%). Ficam sempre pelo menos 2 GB de RAM livres para o sistema e outros serviços (hoje ~0,85 GB). A CPU pode
+trabalhar entre 90 e 100% quando isso servir ao fps (hoje 58%). O objetivo do dia é chegar a 20 fps no mundo,
+seguindo os planos A–D de VISAO-GERAL.md. À meia-noite de 07/12 o projeto inteiro é exportado para outro agente
+(`scripts\export.ps1`: bundle do git com todas as branches, docs, scripts, plano de lotes e dados do dia em
+`D:\gtavilow-data\export\`). Motivo: a placa é o limite e a RAM é o aperto. Mais VRAM tira cópias da memória
+compartilhada (RAM), e a CPU com folga pode tirar trabalho da placa e da thread de envio.
+
+**D-040 (2026-12-06). A D-031 deixa copiar de volta as escritas curtas** (`VICTORY_WC_BACK_BELOW=64` no perfil low: o
+que os shaders escrevem em faixas declaradas com menos de 64 KiB de memória write-combined volta à memória do título como
+antes da D-031). A página que a CPU escreve sobe inteira e levava de volta um valor pequeno que os shaders escreveram ao
+lado: uma das duas texturas de cena saía toda preta em ~10 % dos quadros dela (a piscada preta). Copiando tudo de volta,
+0 pretos e 6,16 fps; só as faixas curtas (~800 por quadro, ~13 MB), 0 pretos e 7,09 fps (com o detector). Sem ele, na
+mesma build: 7,15 fps contra 7,01 do perfil como era e 6,57 copiando tudo. Descartados: desligar a D-031 (~6 % a menos) e
+não subir da página da CPU os bytes que os shaders escreveram (o título
+escrevendo de novo um valor que já escreveu não subiria).
+
+**D-039 (2026-12-05). O perfil low segura os dispatches de mesh do fallback em grupos** (`VICTORY_MESH_RUN=1`; fatias
+de 4 MB por chamada, até 64 chamadas, 256 MB compartilhados pelas listas). Enquanto o título só define pipeline, root
+arguments e heaps entre uma chamada e outra, elas ficam seguradas (cada uma com uma cópia do que liga). Qualquer outro
+comando fecha o grupo, que grava todos os passes de conversão, uma espera, todos os computes, uma espera, todos os
+desenhos e uma espera. Sozinha, cada chamada esperava a placa três vezes, e as ~3 000 chamadas por quadro têm ~1,2 grupo
+de mesh cada. É a ideia do `VICTORY_MESH_BATCH` do fork RX580, sobre o fallback do avatarmanz#20 e sem mudar o tradutor:
+cada chamada tem uma fatia fixa, e os grupos que passam dela rodam vazios (o maior pedido visto, 469 grupos, cabe).
+Programas que gravam buffers ficam no lugar. A/B na mesma build: 6,94 e 6,72 fps contra 4,71 e 4,72. Enhanced barriers
+(`VICTORY_MESH_ENHANCED`), que só esperariam o estágio necessário, não servem: o driver da RX 580 não as aceita.
+
+**D-038 (2026-12-05). Os dispatches de mesh indireto de um registro rodam com assinaturas simples** (`VICTORY_MESH_INDIRECT_ONE`,
+ligado por padrão; `0` volta ao jeito do avatarmanz#20). No mundo são ~2 650–3 500 por quadro, todos de um registro e sem
+contador. A assinatura do PR define as root views a cada registro, e o driver da AMD monta esses comandos na própria placa,
+com um passe e uma espera a cada chamada (~14 µs contra ~2, medido pelo fork RX580). Com um registro, a saída fica no
+começo de cada região: as root views são definidas pela CPU, e um dispatch e um draw simples leem os argumentos que o passe
+de conversão escreveu. A/B intercalado: 4,67 e 5,18 fps contra 2,98 (e 3,02 da `mi-k2`), +65 %. Juntar as duas barreiras do
+fim de cada chamada numa só não mudou nada.
+
+**D-037 (2026-12-05). O perfil low põe a cópia de todo buffer do título na VRAM** (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
+`VICTORY_CARD_BUFFERS_MB=1024`; o padrão numa placa de até 12 GB era só buffers de 16 MiB ou mais, com teto de 512 MB).
+Os shaders leem essas cópias da memória da placa, e é a placa, não a CPU, que procura o que eles escreveram: a CPU fazia
+snapshots de ~217 MB de cópias por quadro para isso (25 ms da thread que envia). A/B intercalado (c1 base c64 c64 base
+c1): todos na VRAM 6,50 e 6,57 fps no mundo, ≥ 1 MiB 6,31 e 6,28, a base 5,15–5,56; a placa parada atrás de nós cai de
+32–39 para 12–14 ms por quadro, a VRAM sobe ~70 MB. É como os outros forks rodam (fxceless `c36971b2`). Os cortes de
+qualidade (render, sombras, LOD, volumétricos) não mudaram nada: o limite é a camada, não o desenho do título.
+
+**D-036 (2026-12-05). O perfil low pula também os cinco compute da introdução** (`dc33a831d92addd1`, `6c4160eab4a573bb`,
+`13dfdd3b1136e407`, `b68f0931f1f47e61`, `95988cc1e16f1d89`, além do `c3878e7eee5ae6e5`). No quadro em que são usados
+pela primeira vez, uma lista do host não fecha (`0x80004005`, STATE item 47) se eles já estiverem prontos. Sem o cache do
+driver quase nunca estavam (4 de 20 rodadas morreram ali); com o cache (D-035) estão, e 2 de 3 rodadas morreram ali em
+05/12. Com os cinco pulados, 4 de 4 chegaram ao mundo. Fechar a lista vazia (port do nvidia `e2ace2d3`) não serve na
+AMD: o `Reset` + `Close` devolve o mesmo erro (o commit foi descartado antes do push). Algum efeito fica faltando até a
+causa ser achada; `-More @{VICTORY_SKIP_PIPELINES='c3878e7eee5ae6e5'}` desenha os cinco de novo.
+
+**D-035 (2026-12-05). Agility SDK 1.618.5, não 1.620.2: com o 1.620 o driver da RX 580 não guarda cache de shaders.**
+Teste de duas passadas (os mesmos pipelines, cada passada num processo novo, `.local\cache-outside.ps1`): com o 1.616.1
+e o 1.618.5 o driver grava em `%LOCALAPPDATA%\AMD\DxcCache` e a segunda passada faz 30 pipelines em menos de 1 s
+(mediana 4 ms, contra 70–90 ms compilando); com o 1.620.2 ele nem abre a pasta (Process Monitor), não guarda nada nas
+sessões do `D3DSCache` que o runtime abre para ele, e a segunda passada custa o mesmo que a primeira. Dentro e fora do app
+do agente deu igual. O 1.620.2 também não lê o que o 1.616.1 gravou. O `play.ps1` passa por cima das pastas a partir de
+1.620 (`VICTORY_D3D12_AGILITY` na janela ainda escolhe qualquer uma). Os outros forks são de RDNA, cujo driver é de outro
+ramo (o da Polaris é o legado), e lá o `DxcCache` aparece em uso (jaxe #179); a ReVIctory instala o 1.621.0 no Windows 10.
+Ninguém mais roda em GCN, por isso ninguém viu. O 1.619.x não foi testado. Pacotes do nuget.org,
+SHA-512 do NuGet e Authenticode da Microsoft conferidos, como no D-010.
+
+**D-034 (2026-12-01). Na RX 580, nenhum pipeline usado pelo título fica recusado: grupos wave32 de várias ondas
+viram uma onda de 64 por onda do console (`Pad`), rasterização conservadora sai onde a placa não tem, e o pipeline de mesh
+emulado não faz blending em alvo inteiro.** Medido com `victory warm --used` (os 2 745 pipelines que as rodadas
+desenharam): 407 sem pipeline do host antes, 0 depois. Os motivos, pela debug layer: 385 compute wave32 com grupo de várias
+ondas ("wants wave lane count of 32 but minimum ... is 64"), 21 com rasterização conservadora, 1 alvo R8_UINT com
+blending. Do abdellahgh01/VIctory-RX580 (`6873620f`, `502278d5`, `c2e2b509`); lá, sem os 385, o pós-processamento deixava a
+imagem vazia. **O cache de traduções precisa da largura mínima da onda na chave** (`host_settings`): ele não é chaveado pela
+versão do tradutor, e uma rodada serve traduções de builds anteriores (`VICTORY_SHADER_FRESH` desligado). Sem isso, as
+mudanças do D-033 não chegavam nem ao `warm` (nem ao jogo). Regra para o próximo agente: **uma correção do tradutor que não
+muda a chave só chega às rodadas depois de `victory shaders` (que sempre retraduz) ou com `VICTORY_SHADER_FRESH=1`.**
+Risco: programas antes descartados passam a rodar; se algum quebrar a imagem ou travar, `VICTORY_WAVE_WIDE=0` volta.
+
+**D-033 (2026-12-01). Na RX 580, um grupo compute wave32 de 32 threads declara `WaveSize(64)`, ligado por padrão
+(`VICTORY_WAVE_WIDE=0` desliga).** A placa só roda ondas de 64 e recusa `WaveSize(32)`: na linha de base da madrugada,
+385 programas compute foram recusados (`0x80070057`) e vários derrubavam 3 a 6 dispatches por quadro. Um grupo que é uma
+onda inteira do console ocupa as primeiras 32 lanes de uma onda de 64; as outras não existem no grupo, então ballots,
+reduções e leituras entre lanes dão o mesmo que no console. Junto: o `v_readlane_b32` dá a volta na lane (bits [4:0]
+numa onda de 32), como o `v_writelane_b32` já fazia. Medido na placa: com o tradutor como para uma placa de 64, 13 dos 18
+testes de GPU antes pulados na RX 580 rodam e acertam. Grupos menores que uma onda ficam recusados: o console roda as
+lanes além do grupo quando o código liga a onda inteira, e no host elas não existem (uma soma de 4 lanes deu 11 na RX
+580). Grupos maiores (várias ondas do console) também: é o segundo passo do fork RX580 (`6873620f`), ainda não portado.
+Do abdellahgh01/VIctory-RX580 `62e02806`.
+
+**D-032 (2026-12-01). O "no lugar" (`VICTORY_INPLACE`, `VICTORY_INPLACE_VIEW`) fica fora do perfil, e a frente "sem
+cópia" para a memória de view do título fecha no Windows.** Três rodadas com o estágio 1 ligado deram 2,48, 2,74 e 2,59 fps
+contra 3,16–3,5 sem ele: as janelas que iriam para a VRAM passam a ser lidas pela placa na RAM, pelo PCIe 3.0. E a memória de
+view não chega ao caminho novo (0 janelas posicionadas em duas rodadas): o título mapeia o pool página a página (35 978 de
+36 243 views são de uma página de 64 KiB), então quase nada é um trecho contínuo de uma seção, e juntar páginas espalhadas
+num recurso contínuo exigiria mapeamento de tiles num heap aberto de endereço, que derruba a placa. Os forks de Linux fazem
+isso pelo Wine, mapeando as páginas na tabela da GPU. O código fica (desligado), com a sonda e os testes na placa.
+Descartado: fazer as seções do `xmem` committed, que não muda o espalhamento.
+
+**D-031 (2026-12-01). `VICTORY_WC_NO_BACK=1` no perfil low.** O que os shaders escrevem nas cópias de memória write-combined
+do título fica na placa, sem cópia de volta: a CPU do título escreve essa memória e não a lê (VKtory, `0x2404`). Lote de
+2026-12-01: 3,50 e 4,23 fps no mundo sozinho, 3,42 / 4,43 / 3,50 com seções de 256 MiB, contra 3,16 da linha de base;
+nenhuma perda de device. Risco: um leitor de CPU desses bytes vê dados velhos (imagem errada em algum efeito); a volta é
+`-More @{VICTORY_WC_NO_BACK=''}`. Veio do nvidia (`50c15a14`), medido também no victory-amd#12.
+
+**D-030 (2026-12-01). Seções de 256 MiB (`VICTORY_SECTION_MB=256`) no perfil low, no lugar de 16.** Quadros nos primeiros
+8 min da carga: 1 210 e 1 168 com 256, contra 1 054–1 180 com 16 nas rodadas antigas e 1 070 na linha de base da noite;
+64 MiB deu 1 101, e 512 (com `WC_NO_BACK`) 1 046. É o tamanho que o victory-amd#48 achou melhor numa 7900 XTX (com 64 MB
+ficou ~20 % mais lento em regime). Descartados: 64 e 512.
+
+**D-029 (2026-11-29). Dois portes do foxhound, ligados por padrão: `VICTORY_PRELUDE_POOL` e `VICTORY_ROOM_REAL`.**
+O prelude de uma lista do host (allocator + lista, ~2,9 MB de RAM do driver cada, medido pelo foxhound) volta a um pool de até
+256 quando a lista faz reset, em vez de ficar com ela até ela morrer: na rodada longa de 18:51 foram 13 277 preludes para 16 935
+listas, com 1 219 listas vivas e +11,2 GB de bytes privados enquanto as listas eram feitas. E o teste de espaço para texturas
+diz "sem espaço" quando a VRAM em uso está a 256 MB do orçamento, mesmo com espaço livre dentro dos blocos (a carga fica em 7,2
+de 7,37 GB; o foxhound viu perdas de device e "out of VRAM" a 99–100 %). O código deles é quase o nosso, então o porte é pequeno
+e cita a origem (readmet3xt-lab/foxhound `9e9ea82c`, GPL-3.0-or-later). Riscos: um prelude reusado antes de a GPU terminar
+(só se devolve depois que toda submissão da lista rodou, a mesma condição do reset), e texturas esperando mais com a VRAM cheia.
+A volta é `-More @{VICTORY_PRELUDE_POOL='0'}` ou `@{VICTORY_ROOM_REAL='0'}`. O memwatch ganhou `preludes_alive` e
+`preludes_kept`.
+
+**D-028 (2026-11-29). `VICTORY_BURY_LAG=8` no perfil low.** Com o perfil novo, o bury lag em 8 deu 1 107 e 1 089 frames
+nos primeiros 8 min da carga, contra 790 e 820 com 16, sem perda de device em duas rodadas de 12 min. As listas vivas caem
+pouco; o ganho vem também dos objetos soltos que deixam a memória mais cedo. Risco: perda de device por memória liberada
+enquanto a GPU ainda a usa (as de 2026-11-25 foram page faults); a volta é `-More @{VICTORY_BURY_LAG='16'}`. Descartadas no
+mesmo lote: seções de 2 MiB (uma lista não fechou), de 4 MiB (ganho dentro da variação) e bury lag 4 (981 frames, abaixo
+do 8). Linha de base com o perfil completo e bury lag 8: 1 180 frames em 8 min.
+
+**D-027 (2026-11-29). O passe de tela cheia do pixel shader `c3878e7eee5ae6e5` é pulado no perfil low
+(`VICTORY_SKIP_PIPELINES`), até a tradução ser corrigida.** Ele trava a RX 580 (`887A0006`, sem page fault) 1 a 2 min depois
+de desenhar pela primeira vez, em toda rodada que chegou nele; pulado, ou com um pixel shader mínimo no lugar, as rodadas
+seguiram 9 min. Custo: o efeito desse passe falta. Só funciona no build diag, que é o que o `play.ps1` usa. Descartado:
+deixar o jogo travar até a correção, porque todo teste de memória morreria nessa cena.
+
+**D-026 (2026-11-28). `VICTORY_SEND_SPARE_MB=0` no perfil low (primeiro 256, depois 0).** A memória de envio que sobra entre submissões é
+write-combined e mora na memória do PC compartilhada com a placa, que é o teto na carga (7,46 GB). No lote da madrugada,
+com o draw que trava pulado, 256 MB deram 535 e 473 frames nos primeiros 8 min da carga contra 291–446 com 768, e o pico da
+memória compartilhada ficou em 6,64–6,75 GB contra 7,00–7,24. Com 0 (nenhum guardado): 773 e 756 frames e pico de
+6,44–6,50 GB; um controle com 768 morreu com a memória a 7,45 GB. Cada envio cria o seu buffer, mais barato que paginar. Descartados no mesmo lote: staging de 32 MB por frame (sem
+efeito fora da variação) e o pool de listas fixo em 96 (esgotou a memória compartilhada aos 5,5 min).
+
+**D-025 (2026-11-28). Rodadas em lote enquanto o usuário dorme (`scripts\batch.ps1`).** O usuário inicia o lote, e ele
+roda o perfil low várias vezes seguidas, uma por entrada de `.local\batch-plan.psd1`, apertando Enter no menu
+(`VICTORY_KEYS`) e fechando o jogo depois de `-Minutes`. O Claude continua sem executar o título (D-005): nunca inicia o
+lote nem o `play.ps1`; só edita a lista de entradas, que o lote relê antes de cada rodada e lê como dados
+(`Import-PowerShellDataFile`), aceitando apenas configurações `VICTORY_*` com valores simples. O lote para se a RX 580 entrar
+em erro (o travamento das 20:16 deixou o driver fora até reiniciar) ou se o C: cair abaixo de 15 GB livres. Descartado: o
+Claude rodar o jogo, pelos mesmos motivos do D-005.
+
+**D-024 (2026-11-28). O pool de listas ociosas fica fixo em 512 no perfil low (`VICTORY_LIST_POOL_MOST=512`) e as listas
+tardias (D-022) saem.** O pool encolhe quando a memória compartilhada com a placa enche, mas na carga ela fica entre 86 e 92 %
+o tempo todo (as nossas cópias e o staging contam nela), e o pool vive em 32 ou 0: listas que rodaram são jogadas fora e
+outras feitas no frame seguinte, com a memória privada crescendo 12–17 GB enquanto são feitas. As listas tardias tiravam a
+lista do host desse pool a cada gravação e dobraram o rodízio (19 718 listas feitas em 14 min). O travamento das 20:16 e
+20:53 não é do bury lag: ele voltou com 64, no mesmo draw. Risco do pool fixo: até 512 listas ociosas guardando a memória dos
+seus allocators. **O pool fixo foi revertido** depois da rodada das 21:20: a memória compartilhada passou do orçamento
+(7 708 de 7 463 MB) e uma lista não fechou por falta de memória (`0x8007000E`) aos 3 min. O encolhimento do pool é o que
+mantém a carga viva; o rodízio é o preço. As listas tardias continuam fora.
+
+**D-023 (2026-11-28). A memória física do título em seções de 16 MiB (`VICTORY_SECTION_MB=16`) no perfil low, portado
+do ProjectLeonida/mandy.** O título pede 6,1 GiB de páginas numa chamada e as mapeia uma página de 64 KiB por vez: uma seção
+com centenas de milhares de views. O que move as páginas de uma seção (o corte do working set, constante num PC de 16 GB)
+percorre essa lista de views segurando o lock da seção, e na carga da rodada das 18:16 o processo gastou 9,7 s de kernel por
+frame. No mandy (RTX 4060 Ti, 32 GB), 16 MiB levaram as travas de remapeamento de 43 para 9 ms por frame, e o launcher deles
+liga. Veio junto, do mesmo commit do OP-lite (e5e7120), a junção de placeholders no `map` (`MEM_COALESCE_PLACEHOLDERS`): um
+mapeamento sobre o corte de duas seções vira duas views, e um mapeamento posterior por cima dos placeholders que elas deixam
+falhava. Os três testes do mandy passam nesta máquina. Resultado (rodada das 19:56): kernel por frame de 4–19 s para 1–3 s e page
+faults de 200–700 mil para 50–160 mil no mesmo estágio da carga, que andou 2,2× mais rápido; nenhuma falha de mapeamento. Descartados do mandy: `LEONIDA_WINDOWS_BAR_MB` (o conserto deles para
+16 GB precisa de Resizable BAR, que a RX 580 não tem), `LEONIDA_BATCH_SCRATCH_POOL` (já temos um pool equivalente),
+`LEONIDA_COMMIT_FLOOR` (−1,6 GB por 2,5× mais uploads) e os ganhos de CPU de 0–2 ms (`REMAP_SPANS`, `PAGE_ASK`,
+`RETIRE_QUEUES`).
+
+**D-022 (2026-11-28). `VICTORY_LIST_HOST_LATE=1` no perfil low.** Com `VICTORY_THIN=1`, a lista nossa de uma gravação fica
+na lista do título até o título resetá-la, e ganhava uma lista do host nova a cada envio. Essas listas do host ficavam fora
+do pool de ociosas, que é o único que encolhe quando a memória compartilhada enche (670 vivas no menu, 4 a 11 ociosas). Agora
+a lista nossa solta a lista do host no envio e pega uma do pool quando a próxima gravação começa. Ganho esperado: só a memória
+das listas (centenas de MB), não os blocos de 32 MB do driver, que a rodada das 18:16 mostrou crescerem com os uploads.
+Descartado: um limite fixo de listas nossas, porque o título decide quantas listas tem. **Revertido** pelo D-024: dobrou
+as listas criadas e não baixou as vivas.
+
+**D-021 (2026-11-28). `VICTORY_BURY_LAG=16` no perfil low.** As listas de uma submissão que rodou e os objetos
+liberados esperam 64 submissões antes de serem reaproveitados ou soltos, uma proteção contra os page faults de
+2026-11-25. Cada lista do host leva dois command allocators, que moram na memória do PC compartilhada com a placa. Na carga
+havia ~1 700 listas vivas (824 no menu), e os blocos de memória do driver foram de 39 para 189–232 (1,2 → 5,5–6,2 GB). O
+upstream já usa 16 em PCs de até 32 GB quando o modo residency está ligado. Risco: voltar a perda de device por página
+liberada cedo demais; 16 submissões ainda são mais de meio frame na carga. Descartado por ora: mexer em como as listas são
+guardadas, antes de ver quanto este número sozinho tira. Resultado (rodada das 18:16): as listas caíram de ~1 630 para
+~1 250 na carga, sem perda de device, mas os blocos do driver não caíram (189 → 196): a hipótese das listas estava errada.
+**Revertido** depois da rodada das 20:16, que acabou com a GPU travada (`887A0006`) aos 14 min, numa barreira: o ganho era
+~0,2 GB e uma perda de device encerra a rodada. **Restaurado** depois da rodada das 21:32: com 64, ~1 740 listas vivas e a
+memória compartilhada passou do orçamento (7 671 de 7 463 MB), e uma lista não fechou por falta de memória. O travamento
+da GPU veio com 16 e com 64, num draw: não era este número.
+
+**D-020 (2026-11-28). `VICTORY_TEXTURE_MAX=512` foi tentado no perfil low e saiu.** A rodada das 16:01 sugeria que a VRAM
+cheia de texturas empurrava o resto para a memória compartilhada. Na rodada das 16:23, com 512, as texturas do host ficaram
+em 3,06 GB (~180 KB cada), como antes: as do título já são pequenas. Ficou no perfil a memória de envio sem dobrar acima de
+64 MB (`send.rs`), que fazia buffers de 512 MB e 1 GB. Descartado também: portar o `VICTORY_TEXTURE_SKIP_LEVELS` do
+nvidia#196 (Aggjeau), que dá o mesmo efeito do limite.
+
+**D-019 (2026-11-28). O staging das texturas usa o pool de blocos (`VICTORY_STAGING_POOL=1`), e as texturas continuam
+fora dele no perfil low.** O `-LowMemory` do upstream (avatarmanz#421) põe `VICTORY_TEXTURE_POOL=0` sem medição, e o
+switch desligava os dois pools juntos. Na rodada das 15:28, o staging de cada textura foi >97% dos buffers de upload
+criados (12 820 buffers, 4,7 GB em 6 min). O switch novo separa o staging; na rodada das 16:01 ele trocou esses buffers
+por 28 blocos de 64 MB, mas a carga travou igual (o gargalo é o volume do que a GPU guarda, ver MEASUREMENTS.md). Descartado por ora: religar o pool de texturas (blocos na VRAM),
+porque a VRAM já chega a 87% e não é ela que trava a carga.
+
+**D-018 (2026-11-28). `VICTORY_ALLOCATOR_TRIM` sai do perfil low (o código fica, desligado).** Na rodada das 13:39 ele
+trocou 9086 allocators e as páginas write-combined continuaram em 11,2 GB: neste driver elas não são dos allocators.
+Medir antes de mexer: o `scripts\wsmap.ps1` e o log de quem cria buffers de upload vêm primeiro.
+
+**D-017 (2026-11-28). O GDK do usuário é extraído, não instalado, e serve só de referência.** A extração
+(`msiexec /a`, o método da própria Microsoft) dá os cabeçalhos e as bibliotecas sem Gaming Services, extensões do
+Visual Studio nem admin. Nada dele entra no repo (asset policy), que vai para o GitHub sob GPL: lá ficam só valores e o
+seu significado, com os nossos nomes.
+
+**D-016 (2026-11-28). As janelas na VRAM usam a memória do título como lado de CPU (`VICTORY_WINDOW_IN_TITLE`), em vez
+de um anel de upload novo.** O envio já copiava os bytes de cada submissão para uma memória própria na hora de preparar,
+então o lado de CPU de uma janela só servia de fonte. Apontá-lo para a memória do título tira a cópia da RAM com uma
+mudança pequena e testável. Custo: páginas sobem inteiras (não há base para comparar por dword), e escritas de shader
+declaradas em janelas ficam na placa. Descartado por ora: o anel de upload do plano original, que é mais código para o
+mesmo efeito.
+
+**D-015 (2026-11-28). O watchdog de 30 s do título é mantido calado no perfil low (`VICTORY_POKE=71b6331:01`).**
+Ele mata o jogo quando o loop principal fica 30 s sem sinal de vida, o que a carga do mundo faz num PC de 16 GB com
+paginação. Calá-lo não esconde um defeito da camada: o jogo continua carregando, só mais devagar, e o memwatch mostra o
+tempo parado. O endereço vale para a imagem `b99f876b` (v1.0.2.1); outra versão do executável precisa de outro endereço.
+Descartado: aumentar o tempo do watchdog patchando código do título, porque é mais invasivo e o upstream já tinha o
+`VICTORY_POKE` para isso.
+
+**D-014 (2026-11-28). Memória unificada do console: redirecionar onde os dados moram, não onde as contas
+rodam.** No console, CPU e GPU usam um pool só; aqui a regra passa a ser "um lugar principal por dado": o que a
+GPU lê fica na VRAM, sem cópia persistente na RAM, e o que só a CPU usa fica na RAM. O motivo: na carga do mundo (rodadas das 11:25
+e 11:30), 3,3 GB de cópias para a placa ficaram na RAM, com a RAM a 94% e ~3,8 GB da VRAM livres.
+Descartado: mandar contas de ponto flutuante do código x86 do título para a GPU, porque a camada não sabe o
+que essas contas significam e isso seria reescrever o jogo. Os shaders já rodam na GPU. Plano em
+[MEMORIA-UNIFICADA.md](MEMORIA-UNIFICADA.md), Fase 4.
+
+**D-012 (2026-11-28). Sem compilação incremental (`CARGO_INCREMENTAL=0` no `msvc-env.ps1`).**
+O `target\debug\incremental` chegou a 19,9 GB numa noite de testes (`target\debug` inteiro: 31,8 GB) e
+deixou o C: com 17,7 GB livres, perto do piso de 15 GB. Sem o incremental, o `target` fica em ~12 GB de
+debug + ~1 GB de diag. Custo: recompilar um crate leva um pouco mais. Se o espaço apertar de novo:
+`Remove-Item -Recurse target\debug`.
+
+**D-007 (2026-11-27). Pagefile mantido como está (32–64 GB no C:).** Limite de commit de 47,9 GB,
+acima dos ≥ 40 GB que o #465 pede. Meta da Fase 4: reduzir o commit de pico para o pagefile
+poder baixar. Orçamento do C:, com piso de 15 GB livres: toolchain (~1,5 GB de Rust e ~7 GB do MSVC),
+`target/` com um único perfil (diag, ~8 GB), cache de shaders (~3 GB).
