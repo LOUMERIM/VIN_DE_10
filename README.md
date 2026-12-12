@@ -65,7 +65,7 @@ As decisões estão em [DECISIONS.md](docs/gtavilow/DECISIONS.md) e as medidas e
 
 ## Em teste agora: mesh como vertex shader
 
-`VICTORY_MESH_VS=1`. A ideia é do fork para RX 580 do Old Wolf (bymsec/victory-rx580, `84b3f22a8`, +20 % lá), que segue
+A ideia é do fork para RX 580 do Old Wolf (bymsec/victory-rx580, `84b3f22a8`, +20 % lá), que segue
 o esquema do patch meshemu.
 - Um programa de mesh cujas threads nunca se encontram é traduzido também como o vertex shader do seu draw. O compute do
   fallback passa a escrever só os triângulos.
