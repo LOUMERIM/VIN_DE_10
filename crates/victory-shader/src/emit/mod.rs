@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod depth;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -123,6 +124,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
+pub use depth::early_depth_on;
+pub use mesh_vs::{mesh_vs_on, mesh_vs_takes};
 pub use lower::{host_settings, limit_exit, set_host_barycentrics, set_host_max_wave, set_host_min_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -515,12 +518,27 @@ pub struct MeshFallback {
     /// on as constant outputs, drawn three unshared vertices per primitive.
     pub expanded: bool,
     pub layout: MeshLayout,
+    /// Mesh as vertex shader (`mesh_vs::mesh_vs_on`): [`vertex`](Self::vertex)
+    /// is the mesh program itself, binding what [`compute`](Self::compute)
+    /// binds (the mesh stage's root arguments are set for the draw too), and
+    /// the compute pass writes only the triangles (`layout.vertex_dwords` 0;
+    /// `t0` is read by no one).
+    pub vs_mesh: bool,
 }
 
 /// Translates the mesh program of a console shader container as a compute
 /// shader that writes its vertices and triangles to buffers, and the vertex
 /// shader that draws them ([`MeshFallback`]).
 pub fn translate_mesh_as_compute(container: &[u8]) -> Result<MeshFallback, ShaderError> {
+    translate_mesh_as_compute_with(container, true)
+}
+
+/// [`translate_mesh_as_compute`]; with `vs_form` false, never in the
+/// vertex-shader form (`mesh_vs::mesh_vs_takes`).
+pub fn translate_mesh_as_compute_with(container: &[u8], vs_form: bool) -> Result<MeshFallback, ShaderError> {
+    if !vs_form {
+        return mesh_vs::without_mesh_vs(|| translate_mesh_as_compute_with(container, true));
+    }
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -565,12 +583,78 @@ pub fn emit_mesh_as_compute(
         vertex_dwords: 4 * outputs.len() as u32,
         primitive_dwords: 4 * prims.len() as u32,
     };
-    Ok(MeshFallback {
-        compute,
+    let mut fallback = MeshFallback {
         vertex: fallback_vertex_shader(&outputs, &prims, &layout),
+        compute,
         expanded: !prims.is_empty(),
         layout,
-    })
+        vs_mesh: false,
+    };
+    if mesh_vs::mesh_vs_on()
+        && !mesh_vs::NO_MESH_VS.get()
+        && prims.is_empty()
+        && let Some((vertex, compute)) = mesh_as_vertex_shader(c, native, p, st, io, res, &fallback.compute)
+    {
+        fallback.vertex = vertex;
+        fallback.compute = compute;
+        fallback.layout.vertex_dwords = 0;
+        fallback.vs_mesh = true;
+    }
+    Ok(fallback)
+}
+
+/// Mesh as vertex shader (`mesh_vs::mesh_vs_on`): the mesh program lowered as
+/// the vertex shader of its draw, and as compute that writes only the
+/// triangles; none if it does not lower so (its threads meet, it writes
+/// memory) or binds otherwise than `compute`, the full compute form, whose
+/// bindings the pipeline's root signature is made for.
+fn mesh_as_vertex_shader(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    compute: &HostShader,
+) -> Option<(HostShader, HostShader)> {
+    // `VICTORY_MESH_VS_WHY=1`: why one does not, on stderr (for `victory mesh-compute`).
+    let why = |what: &str| {
+        if std::env::var_os("VICTORY_MESH_VS_WHY").is_some() {
+            eprintln!("MESH-VS-NO {what}");
+        }
+    };
+    let (vertex, wave, _, _) = match mesh_vs::with_mesh_vs(|| emit_program_with(c, native, p, st, io, res, false)) {
+        Ok(v) => v,
+        Err(e) => {
+            why(&format!("vertex: {e}"));
+            return None;
+        }
+    };
+    let (indices, _, _, _) = match mesh_vs::with_mesh_indices(|| emit_program_with(c, native, p, st, io, res, true)) {
+        Ok(v) => v,
+        Err(e) => {
+            why(&format!("indices: {e}"));
+            return None;
+        }
+    };
+    let within = |a: &[u8], b: &[u8]| a.iter().all(|x| b.contains(x));
+    let same = indices.user_data == compute.user_data
+        && indices.samplers == compute.samplers
+        && indices.root_cbvs == compute.root_cbvs
+        && indices.root_srvs == compute.root_srvs
+        && indices.root_uavs == compute.root_uavs;
+    let inside = wave.is_none()
+        && vertex.user_data.iter().all(|u| compute.user_data.contains(u))
+        && compute.samplers.starts_with(&vertex.samplers)
+        && within(&vertex.root_cbvs, &compute.root_cbvs)
+        && within(&vertex.root_srvs, &compute.root_srvs)
+        && within(&vertex.root_uavs, &compute.root_uavs);
+    if !same {
+        why("indices: binds otherwise than the compute form");
+    } else if !inside {
+        why("vertex: binds past the compute form or asks a wave size");
+    }
+    (same && inside).then_some((vertex, indices))
 }
 
 /// The vertex shader of a [`MeshFallback`].

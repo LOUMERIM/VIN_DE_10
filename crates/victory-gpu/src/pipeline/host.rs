@@ -422,6 +422,11 @@ pub(crate) struct MeshFallback {
     /// signature, where the compute pass's parameters lie in spaces of
     /// their own (avatarmanz#20 made a compute root signature apart).
     pub(crate) signatures: Option<crate::mesh_indirect::Signatures>,
+    /// Mesh as vertex shader (`VICTORY_MESH_VS=1`): [`HostPipeline::pso`]'s
+    /// vertex shader is the mesh program, which reads the mesh stage's root
+    /// arguments (set for the draw as for the compute pass), and the compute
+    /// pass writes only the triangles.
+    pub(crate) vs_mesh: bool,
 }
 
 pub(crate) struct HostPipeline {
@@ -930,6 +935,7 @@ impl HostPipeline {
                 ?shaders,
                 layout = ?f.layout,
                 expanded = f.expanded,
+                vs_mesh = f.vs_mesh,
                 "host mesh pipeline, run as compute"
             );
             crate::host::name(&pso, || format!("{shaders:?} fallback"));
@@ -954,6 +960,7 @@ impl HostPipeline {
                     inputs,
                     expanded: f.expanded,
                     signatures,
+                    vs_mesh: f.vs_mesh,
                 }),
                 pso,
                 root,

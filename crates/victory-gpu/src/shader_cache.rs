@@ -146,6 +146,12 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::limit_exit() {
             bytes.extend_from_slice(b"VICTORY_LIMIT_EXIT=0");
         }
+        // Depth tests before the pixel programs the console tests first
+        // (`VICTORY_EARLY_DEPTH`, default on). Only when on: the translations
+        // cached before it, without the flag, keep their key for `=0`.
+        if victory_shader::emit::early_depth_on() {
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

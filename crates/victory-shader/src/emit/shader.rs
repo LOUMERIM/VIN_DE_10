@@ -153,6 +153,8 @@ pub(crate) struct Pairs {
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// ForceEarlyDepthStencil (no `SFI0` bit; `depth::early_depth`).
+    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -281,6 +283,12 @@ pub(crate) struct Shader {
     /// The mesh program is emitted as a compute shader that writes its
     /// outputs to the [`MESH_OUT_SPACE`] UAVs (hosts without mesh shaders).
     pub mesh_as_compute: bool,
+    /// The mesh program is emitted as the vertex shader of its draw, binding
+    /// what its compute form binds (`lower::mesh_vs_on`).
+    pub mesh_vs: bool,
+    /// Threads meet (LDS, a wave or quad operation, a barrier) or memory is
+    /// written: no mesh program as vertex shader.
+    pub meets: bool,
     /// Handles of the [`MESH_OUT_SPACE`] UAVs, by register.
     mesh_out: [Option<V>; 3],
     /// Handles of `t0`-`t2` in [`MESH_OUT_SPACE`], by register: what a mesh
@@ -354,6 +362,8 @@ impl Shader {
             prims: Vec::new(),
             mesh: None,
             mesh_as_compute: false,
+            mesh_vs: false,
+            meets: false,
             mesh_out: [None; 3],
             mesh_in: [None; 3],
             geometry: None,
@@ -384,6 +394,7 @@ impl Shader {
         let arr = self.m.array(self.lds_dwords, self.t.i32);
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
+        self.meets = true;
         g
     }
 
@@ -398,6 +409,12 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // (`rawBufferStore`, `bufferStore`, `textureStore`: memory written;
+        // `storeOutput` is an output.)
+        self.meets |= ["wave", "quad", "barrier", "atomic", "bufferUpdateCounter"]
+            .iter()
+            .any(|p| name.starts_with(p))
+            || name.contains("Store");
         if self.pairs.is_some()
             && let Some(v) = self.paired_op(block, name, ret, opcode, args)
         {
@@ -766,7 +783,9 @@ impl Shader {
     /// How far this shader's bindings are moved: [`MESH_COMPUTE_SPACES`] for
     /// a mesh program run as compute.
     pub(crate) fn space_shift(&self) -> u32 {
-        if self.mesh_as_compute {
+        // (As vertex shader, the mesh program binds what its compute form
+        // binds: the pipeline's one root signature has them there.)
+        if self.mesh_as_compute || self.mesh_vs {
             MESH_COMPUTE_SPACES
         } else {
             0
@@ -841,7 +860,9 @@ impl Shader {
         };
         // Two console groups in one wave ([`Pairs`]): an index the console
         // holds for one wave (a scalar register's) may differ between them.
-        let nonuniform = nonuniform || self.pairs.is_some();
+        // Mesh as vertex shader: a host wave holds vertices of other groups,
+        // and an index the console holds for its group may differ.
+        let nonuniform = nonuniform || self.pairs.is_some() || self.mesh_vs;
         self.nonuniform_handles += u32::from(nonuniform);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(

@@ -206,12 +206,16 @@ impl Shader {
     pub(crate) fn mesh_fallback(&self) -> Option<&victory_shader::emit::MeshFallback> {
         self.mesh_fallback
             .get_or_init(|| {
-                let done = victory_shader::emit::translate_mesh_as_compute(&self.container);
+                let done = victory_shader::emit::translate_mesh_as_compute_with(
+                    &self.container,
+                    victory_shader::emit::mesh_vs_takes(&self.hash),
+                );
                 match &done {
                     Ok(f) => tracing::info!(
                         hash = %self.hash,
                         layout = ?f.layout,
                         expanded = f.expanded,
+                        vs_mesh = f.vs_mesh,
                         "mesh shader translated as compute"
                     ),
                     Err(e) => tracing::warn!(

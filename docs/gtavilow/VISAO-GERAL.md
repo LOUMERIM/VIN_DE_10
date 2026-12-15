@@ -1,7 +1,38 @@
-# Visão geral do desempenho (11/12/2026)
+# Visão geral do desempenho (14/12/2026)
 
-A anterior (06/12) está no histórico do git. Números detalhados em MEASUREMENTS (10/12 e 11/12); decisões em DECISIONS
-(D-043 a D-052). Médias de 4 a 8 minutos depois da carga do mundo, rodadas alternadas (D-048).
+A anterior (11/12) está no histórico do git. Números detalhados em MEASUREMENTS (10 a 14/12); decisões em DECISIONS
+(D-043 a D-057). Médias de 4 a 8 minutos depois da carga do mundo, rodadas alternadas (D-048).
+
+## O que mudou em 14/12
+
+- **Fontes:** VODKA v0.7.0–v0.7.3 e o novo `vodkardna` (VGLALALA/vodka-rdna, o VODKA para Radeon RDNA 2–4). Nenhum dos
+  dois cita Polaris. O que serviu foi portado e medido abaixo; o resto está em FONTES (14/12).
+- **Teste de profundidade antes do pixel shader** (D-056): o console pede isso em 3 023 dos 12 127 programas de pixel.
+  Neutro na RX 580 (o driver já testava antes nos que descartam). Fica ligado, como no console.
+- **Mesh como vertex shader** (D-055 revista): a imagem está certa. O vidro "sumido" de 12/12 era o personagem em outra
+  pose, porque a comparação pegou outro instante. **Mas não ganha fps:** 11,39 ligado contra 11,54 desligado, com os
+  mesmos draws. Fica desligado.
+- **Sombras distantes do sol sem os draws de mesh** (D-057, `VICTORY_SKIP_SHADOW_MESH=1`): +1 a +4 %, trocando as sombras
+  distantes do cenário. Desligado; a escolha é sua (decisão 5).
+- Commits locais, sem push: `9ad7dc532`, `23f575af1`, `73a1cc74b` (de 12/12), `9536c64b4`, `e97fda916`, `0c4f25267`.
+
+## O que mudou em 12/12
+
+- **Publicado:** [LOUMERIM/VIN_DE_10](https://github.com/LOUMERIM/VIN_DE_10). É uma cópia limpa da árvore de 12/12, sem o
+  histórico, porque o histórico tem o e-mail do usuário e, em 4 commits de 28–29/11, o caminho do executável com o nome
+  da release. O README de lá é este `docs/gtavilow/README-PUBLICO.md`.
+  - O CI de lá não tem placa. Um teste que exigia ondas de 64 agora é pulado sem placa (commit local `23f575af1`).
+  - O README não pode citar switches que o código de lá não tem (o teste `documented_switches_are_read`).
+  - A terceira rodada do CI (`8270b1a`) ainda não tinha terminado quando paramos.
+- **Fontes revistas** (FONTES, 12/12). O que serve ao fallback de mesh é o "mesh como vertex shader" do fork RX 580 do
+  Old Wolf (+20 % lá).
+- **Envio por partes e custo fixo de cada envio: neutros** (D-053, D-054). O lado da CPU tem um teto de ~14 % no corte.
+- **Mesh como vertex shader (D-055):** portado, atrás de `VICTORY_MESH_VS=1`, desligado. 98 % dos programas de mesh se
+  qualificam. No jogo ainda falta pelo menos um draw (o vidro fosco da janela some), e o jogo desenha metade dos draws:
+  por isso os 11,5–13 fps dessas rodadas ainda não contam. **É o próximo passo:** achar os pipelines que param de
+  desenhar no modo novo.
+- **Sem push para o vilowka** desde `b73d5a513`: os commits locais `9ad7dc532` (o switch) e `23f575af1` (o teste) e os
+  docs de hoje esperam o mesh como VS sair com a imagem inteira.
 
 ## Onde estamos
 
@@ -61,20 +92,23 @@ submissão atrás da cópia · guardar onde as reservas acabam no write watch (a
 | 1 | **Densidade de pessoas e carros** no perfil low (`VICTORY_CROWD`/`VICTORY_TRAFFIC`, já prontos) | +4 % a 0,5 (medido) | nenhum | menos gente e carros na rua |
 | 2 | ~~Envio por partes~~ e ~~custo fixo de cada envio~~ **medidos em 11 e 12/12: neutros** (D-053, D-054). O custo está espalhado (refreshes 13 ms por quadro, heaps 10, passos na placa 8, cópias na placa 8, write watch 7); o renderer port 2 e o port RT não mudaram o fps. Sobra o `cold_skip` do VODKA (a volta pelas páginas dos refreshes), sem medida de quanto rende | teto de ~14 % no corte (a placa já trabalha ~86 % do quadro) | médio | baixo |
 | 3 | **Fila de compute** (async compute): a GCN tem 4 ACEs paradas; hoje tudo vai para uma fila só | incerto, talvez +5–15 % na placa | alto: reescrita de filas e sincronização | travas e corridas na placa |
-| 4 | **Fallback de mesh mais barato** (o maior custo da placa e 71 % das threads de lista) | o maior teto, incerto | alto: pesquisa (meshemu, draws por cantos) | imagem |
+| 4 | **Fallback de mesh mais barato**: o mesh como vertex shader deu neutro (14/12, D-055) com a imagem certa. Antes de outra aposta, medir quanto do tempo da placa o fallback toma de fato (os `rtstamps` dos runs de mesh) | incerto | médio | baixo |
+| 4b | **Sombras distantes sem os draws de mesh** (`VICTORY_SKIP_SHADOW_MESH=1`, pronto, D-057) | +1 a +4 % no corte (medido) | nenhum | sombras distantes do cenário somem |
 | 5 | **Otimizador de shaders do VODKA** (13 mil linhas contra 2,3 mil, mesma origem) | +2,4 % lá com a placa no limite | médio: contar instruções antes de portar | D-051: menos instruções nem sempre dá fps na RX 580 |
 | 6 | **Menos write watch e menos refreshes** na thread de envio | pequeno enquanto a placa limitar | médio | baixo |
 
-**Recomendação**: o 1 agora, se a imagem com menos gente servir. O lado da CPU tem pouco a dar no corte (11 e 12/12:
-a placa já trabalha ~86 % do quadro). O que falta para o corte sair de 11–12 fps está no trabalho da placa: o 3, o 4 e o 5. O 3 e o 4 são as apostas para chegar perto de
-20 fps na base, e pedem dias de trabalho cada um.
+**Recomendação**: o 1 e o 4b agora, se a imagem com menos gente e sem as sombras distantes servir (juntos, uns +5–8 %).
+O lado da CPU tem pouco a dar no corte (11 e 12/12: a placa já trabalha ~86 % do quadro). O que falta para o corte sair
+de 11–12 fps está no trabalho da placa. A aposta grande que sobra é o 3 (dias de trabalho); o 5 é menor e mais seguro.
 
 ## Decisões para o usuário
 
 1. Pôr a densidade 0,5 (ou outro valor, de 0 a 1,5) no perfil low?
-2. Qual frente grande depois, agora do lado da placa: fila de compute, fallback de mesh mais barato ou o otimizador de
-   shaders do VODKA? (O envio por partes e o custo fixo de cada envio foram medidos neutros em 11 e 12/12.)
+2. Qual frente depois do release do VIN_DE_10: a fila de compute (3, a aposta grande) ou o otimizador de shaders do
+   VODKA (5)?
 3. Jogar com o jogo sozinho na tela (o estado rápido): vale um aviso no `play.ps1`?
+4. O VIN_DE_10 recebe o código novo a cada etapa validada, ou só em marcos? (Em 14/12 você pediu um release.)
+5. Pôr o `VICTORY_SKIP_SHADOW_MESH=1` (sombras distantes do cenário fora) no perfil low?
 
 ## Ferramentas
 
@@ -86,3 +120,5 @@ a placa já trabalha ~86 % do quadro). O que falta para o corte sair de 11–12 
 - `VICTORY_TIMELINE`: a cadeia de alguns quadros, com os timestamps da placa (deixa os quadros lentos).
 - A linha do relógio da placa no console: placa parada atrás da thread de envio, `Present`, tearing.
 - `scripts\sysload.ps1`: CPU por núcleo e por thread, motores e memória da placa, ao lado de uma rodada.
+- Comparar capturas: o quadro N de duas rodadas não é o mesmo instante do jogo. Procurar, na outra rodada, o quadro mais
+  parecido na imagem inteira e só então comparar a região (assim se viu, em 14/12, que o "vidro sumido" era pose).

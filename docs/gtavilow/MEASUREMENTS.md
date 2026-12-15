@@ -1889,3 +1889,86 @@ pilha com as checagens do unwind custa ~3 ms), então os números finos são apr
   `bba90b2f` pulados): 11,67, nada a mais. `base-k9` (20:03): 6,69. **No corte os dois limites se encontram**: o motor
   3D da placa 87 % ocupado e a thread de envio trabalhando 85 ms de um quadro de ~86 (a placa parada ~10 ms por quadro
   atrás dela). Para passar de ~11,6 fps no corte, os dois precisam cair juntos.
+
+## 2026-12-12, manhã: mesh como vertex shader (`VICTORY_MESH_VS=1`, D-055)
+
+Do fork para RX 580 do Old Wolf (bymsec/victory-rx580 `84b3f22a8`, +20 % lá), que segue o esquema do meshemu (FONTES,
+12/12). Sem o jogo (`victory mesh-compute <pasta do jogo>`, `VICTORY_MESH_VS_WHY=1`): **9 124 de 9 282** programas de
+mesh se qualificam. Os 158 que não se qualificam: 71 passam dos limites, 44 têm threads que se encontram ou gravam
+memória, 42 têm uma operação entre lanes. No primeiro teste, nenhum programa se qualificava, porque o `v_mbcnt` (o
+índice da lane) era recusado fora do compute; corrigido. No jogo: 1 198 pipelines de mesh com o modo novo, 8 sem ele,
+nenhum recusado. Lote alternado, corte, mesmo build:
+
+| Rodada | modo | fps (4–8 min) | draws/quadro | chamadas de mesh/quadro |
+|---|---|---|---|---|
+| `mvs1-cut-k` (fria) | ligado | 11,89 | 887 | 2 875 |
+| `mvs1-cut-k2` | ligado | 12,96 | 681 | 1 959 |
+| `mvs0-cut-k` | desligado | 9,78 | 1 492 | 3 412 |
+| `mvs1-cut-k3` | ligado | 11,54 | 752 | 2 249 |
+| `rt0-cut-k2` (11/12, base) | desligado | 11,50 | 1 107 | ~3 700 |
+
+- **Com o modo ligado, o jogo desenha bem menos** (681–887 draws contra 1 107–1 492). Por isso o fps não compara: a
+  carga mudou.
+- **As capturas** (`cap-mvs1-k`, `cap-mvs0-k`, quadro 4 096, em `D:\gtavilow-data\capture`) mostram a cena da cela
+  certa nos dois modos: paredes, personagem e pátio. **Com o modo ligado, o vidro fosco da janela some** (a vista lá
+  fora fica nítida). Falta pelo menos um draw de mesh, e talvez a culling do jogo reaja ao que falta.
+- A seguir: achar quais pipelines de mesh param de desenhar no modo novo. Candidatos: os de vidro e transparência, e os
+  que leem o `SV_VertexID`, que agora é o índice do vértice no grupo. Depois, medir de novo com a mesma carga.
+## 2026-12-14, noite: teste de profundidade antes do pixel shader (`VICTORY_EARLY_DEPTH`, D-056)
+
+Do `larp` (`85b5b41a9`), como o VODKA mantém (FONTES, 14/12). Sem o jogo (`victory mesh-compute`): dos **12 127**
+programas de pixel, o console testa a profundidade antes em **3 023**, e **2 423** desses descartam pixels. Lote alternado,
+corte, mesmo build (`9536c64b4`), `Present` rápido em todas:
+
+| Rodada | modo | fps (4–8 min) | draws/quadro |
+|---|---|---|---|
+| `ed1-cut-k` (fria: 385 pipelines feitos no meio da janela) | ligado | 8,97 | 1 104 |
+| `ed0-cut-k` | desligado | 11,56 | 1 111 |
+| `ed1-cut-k2` | ligado | 11,42 | 1 120 |
+| `ed0-cut-k2` | desligado | 11,46 | 1 091 |
+| `ed1-cut-k3` | ligado | 11,61 | 1 134 |
+
+- **Neutro** (ligado 11,42/11,61, desligado 11,56/11,46). Num programa que descarta, o driver da AMD já testa a
+  profundidade antes do programa e só grava depois (o "re-Z"), então os pixels escondidos já não eram sombreados. A
+  marca muda só quem grava a profundidade, e quando.
+- Fica ligado: é o que o console faz, e um programa que escreve em views deixa de escrever por pixels que o teste rejeita.
+## 2026-12-14, noite: mesh como vertex shader de novo (D-055)
+
+**O vidro fosco nunca sumiu.** O quadro 4096 não cai no mesmo instante do jogo em todas as rodadas; o personagem estava
+em outra pose. Procurando, para cada captura, o quadro da referência (`cap-mvs0-k`, sem o modo) mais parecido na imagem
+inteira, a captura com o modo (`cap-mvs1-k`, quadro 4096) bate com o quadro 4259 da referência: diferença média 2,9 nas
+células da janela. As duas primeiras rodadas de uma busca por metades (`VICTORY_MESH_VS_PART`) também batem (4,7 e 3,7).
+A imagem do modo está certa nessa cena.
+
+Lote alternado, corte, build de 14/12 (teste de profundidade ligado), 1 889 programas de mesh na forma de VS:
+
+| Rodada | modo | fps (4–8 min) | draws/quadro |
+|---|---|---|---|
+| `mvs1-cut-m` | ligado | 11,32 | 1 111 |
+| `mvs0-cut-m` | desligado | 11,57 | 1 106 |
+| `mvs1-cut-m2` | ligado | 11,30 | 1 094 |
+| `mvs0-cut-m2` | desligado | 11,42 | 1 098 |
+| `mvs1-cut-m3` | ligado | 11,56 | 1 116 |
+| `mvs0-cut-m3` | desligado | 11,63 | 1 135 |
+
+- **Neutro, um pouco abaixo** (11,39 contra 11,54 de média). Os draws por quadro agora são os mesmos nos dois modos; a
+  diferença de 12/12 (681–887 contra 1 492) não se repete.
+- O +20 % do fork do Old Wolf não vem para cá. Ali o fallback é outro (o `mesh_emu.rs` da linha `rx580`); no nosso, o
+  `VICTORY_MESH_RUN` já junta os computes, e a conta dos vértices não é o que pesa.
+- Os ~255 draws por quadro "sem pipeline do host" das linhas de fps são os estágios do construtor de BVH (o RT fica
+  desligado no low): esperado.
+## 2026-12-14, noite: sombras distantes do sol sem os draws de mesh (`VICTORY_SKIP_SHADOW_MESH=1`, D-057)
+
+Do nomesh patch do darner, como está no PR #381 do VODKA (FONTES, 12/12, item 4). As células 2 e 3 do atlas de sombra
+do sol (768×3072 no low, quatro cascatas da mais perto para a mais longe) ficam sem os draws de mesh: ~530–580 chamadas
+indiretas de mesh por quadro deixadas de fora na cela. Lote alternado, corte, mesmo build:
+
+| Rodada | modo | fps (4–8 min) | draws/quadro |
+|---|---|---|---|
+| `ssm1-cut-k` | pula | 11,73 | 1 097 |
+| `ssm0-cut-k` | desenha | 11,63 | 1 107 |
+| `ssm1-cut-k2` | pula | 11,78 | 1 085 |
+| `ssm0-cut-k2` | desenha | 10,93 | 1 113 |
+
+- **+1 a +4 %** (11,76 contra 11,63; a 10,93 parece fora da curva). É do tamanho da densidade de pessoas, trocando as
+  sombras distantes do cenário. A captura da cena ficou para depois: a cela mostra pouco das cascatas distantes.

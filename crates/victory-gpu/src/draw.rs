@@ -488,6 +488,10 @@ pub(crate) struct State {
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
+    /// The depth texture's size when only a depth target is bound (a shadow
+    /// map), `(0, 0)` otherwise: [`State::far_shadow_mesh`] reads the
+    /// cascade from where the viewport sits in it.
+    depth_only_size: (u32, u32),
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
@@ -602,6 +606,28 @@ fn mesh_test() -> u8 {
 /// draws whose mesh shader's hash ends in one of the first digits (and
 /// whose digit before it is one of the second, if given) are issued: a
 /// search for the shaders that stop the card.
+/// `VICTORY_SKIP_SHADOW_MESH`: the sun's shadow cascades whose mesh draws are
+/// kept, the nearest ones (`State::far_shadow_mesh`); `None` (unset, `0`):
+/// all of them. `1` keeps two, `keep=N` keeps N. A trade of picture for
+/// card time, as `VICTORY_CROWD`: the far shadows of what mesh programs draw
+/// (most of the scenery) go. Read once.
+fn far_shadow_keep() -> Option<u32> {
+    static KEEP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let v = std::env::var("VICTORY_SKIP_SHADOW_MESH").ok()?;
+        let v = v.trim();
+        let keep = match v {
+            "" | "0" => None,
+            "1" => Some(2),
+            _ => v.strip_prefix("keep=").and_then(|n| n.parse().ok()),
+        };
+        if let Some(keep) = keep {
+            tracing::info!(keep, "the sun's far shadow cascades drawn without mesh draws (VICTORY_SKIP_SHADOW_MESH)");
+        }
+        keep
+    })
+}
+
 fn mesh_kept(pipeline: usize) -> bool {
     static KEEP: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
     let Some((last, before)) = KEEP.get_or_init(|| {
@@ -1275,6 +1301,14 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        self.depth_only_size = match &dsv {
+            Some((texture, _)) if views.is_empty() => {
+                // SAFETY: a live host texture.
+                let d = unsafe { texture.GetDesc() };
+                (u32::try_from(d.Width).unwrap_or(0), d.Height)
+            }
+            _ => (0, 0),
+        };
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -1622,7 +1656,14 @@ impl State {
     /// (pop-k2's pictures, 2026-12-05). avatarmanz#20 binds it with
     /// `prepare_for`.
     fn bind_fallback_draw(&mut self, list: &HostList, p: &HostPipeline) -> bool {
-        if !self.bind_as(list, p, &p.pso, p.stages.get(1..).unwrap_or(&[]), false, false) {
+        // Mesh as vertex shader: the mesh program is the vertex shader, and
+        // reads the mesh stage's arguments too.
+        let stages = if p.fallback.as_ref().is_some_and(|f| f.vs_mesh) {
+            &p.stages[..]
+        } else {
+            p.stages.get(1..).unwrap_or(&[])
+        };
+        if !self.bind_as(list, p, &p.pso, stages, false, false) {
             return false;
         }
         self.target_states(list);
@@ -4025,6 +4066,35 @@ impl State {
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
+    /// Whether this mesh draw goes to a far cascade of the sun's shadow atlas
+    /// that `VICTORY_SKIP_SHADOW_MESH` leaves out ([`far_shadow_keep`]). A
+    /// cascade is a square cell of a depth-only target larger than the
+    /// viewport (768x3072 at low quality: four cells one above the other,
+    /// near to far); a depth-only target the viewport fills (a lamp's shadow,
+    /// a slice of an array of them) is always drawn. From darner's
+    /// nomesh patch (`LARP_SKIP_SHADOW_MESH`) as VODKA pull request 381 has it
+    /// (`State::far_shadow_mesh`, which added the last rule).
+    fn far_shadow_mesh(&self) -> bool {
+        let Some(keep) = far_shadow_keep() else {
+            return false;
+        };
+        let (w, h) = self.depth_only_size;
+        let Some(vp) = self.viewports.first() else {
+            return false;
+        };
+        if w == 0
+            || !(vp.Width >= 1.0 && vp.Width == vp.Height)
+            || (w as f32) < vp.Width * 1.5 && (h as f32) < vp.Height * 1.5
+        {
+            return false;
+        }
+        let cols = ((w as f32 / vp.Width).round() as u32).max(1);
+        let cell = ((vp.TopLeftY / vp.Height).round().max(0.0) as u32)
+            .saturating_mul(cols)
+            .saturating_add((vp.TopLeftX / vp.Width).round().max(0.0) as u32);
+        cell >= keep
+    }
+
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -4035,7 +4105,7 @@ impl State {
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && let Some(f) = &p.fallback
         {
-            let kept = mesh_test() != 1 && mesh_kept(self.pipeline);
+            let kept = mesh_test() != 1 && mesh_kept(self.pipeline) && !self.far_shadow_mesh();
             // Held in the list's run, if runs are on; else after it, alone.
             let held = if kept && x > 0 { self.mesh_run_call(list, p, f, HeldGroups::Direct(x)) } else { None };
             if held.is_none() {
@@ -4992,6 +5062,10 @@ impl State {
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+            return false;
+        }
+        if kind == MESH && self.far_shadow_mesh() {
+            why("a far cascade of the sun's shadows (VICTORY_SKIP_SHADOW_MESH)");
             return false;
         }
         // A pipeline whose mesh program runs as compute (no mesh shaders on

@@ -1,6 +1,6 @@
 # Fontes externas: onde procurar e o que já se achou
 
-_Atualizado em 2026-12-12._ **Em 03/12 o GitHub tirou do ar por DMCA o `nvidia` (trustno1-coder), o `dexnom`, o
+_Atualizado em 2026-12-14._ **Em 03/12 o GitHub tirou do ar por DMCA o `nvidia` (trustno1-coder), o `dexnom`, o
 `rx580` e o `razda`; o `vktory` sumiu. Em 05/12 também não existem mais o `jaxe`, o `eikkapine` (victory-amd) e o
 `foxhound`.** As refs locais desses remotos ficam (um fetch que falha não as apaga); o
 `nvidia` segue no Forgejo (remoto `nvfj`). O nosso `vilowka` também está no GitHub. Guia para achar correções nos outros forks do VIctory sem reler tudo.
@@ -24,7 +24,8 @@ dela se comparam direto com os nossos.
 | `reterry` | github.com/ReTerryDavis/ReVIctory | "ReVIctory" (zeex64 e outros): RX 9070 XT/RDNA 3–4, exige mesh e 32 GB; launcher, `victory-recomp`, `victory-dxil`, `victory-replay` | PRs no GitHub (#74 tile heap) | **nenhuma** (histórico próprio, 674 commits) |
 | `revrdna3` | github.com/VGLALALA/ReVictory-RDNA3 | ReVIctory v0.5.0 afinado para RX 7000 (AVX-512, wave32 dual-issue) | poucos PRs | **nenhuma** (derivado do `reterry`) |
 | `larpamd` | github.com/iceboerg00/larp-amd | fork AMD do `larp` (gamingwithhomie/larp, crates `larp-*`, switches `LARP_*`), v4.5.1 de 06/12; branches `main`, `stable`, `strides-keep` | issues e PRs no GitHub | com o `larp` em `f2097561` (160 commits próprios); com o nosso, nenhuma |
-| `vodka` | github.com/skuza-oss/vodka | "VODKA" (skuza): o `larp` do build CNF com launcher; **só NVIDIA RTX** (SM 6.6, ondas de 32, AVX2) | ~240 issues e PRs no GitHub | **nenhuma** (começa em `ce75e9b6`, "upstream cnf src_3"); 140 commits até `8c65543e` (v0.5.5, 11/12) |
+| `vodka` | github.com/skuza-oss/vodka | "VODKA" (skuza): o `larp` do build CNF com launcher; NVIDIA RTX, e Radeon desde a v0.7.0 (12/12) (SM 6.6, ondas de 32, AVX2) | ~240 issues e PRs no GitHub | **nenhuma** (começa em `ce75e9b6`, "upstream cnf src_3"); v0.7.3 em `bd9b7c28d` (14/12) |
+| `vodkardna` | github.com/VGLALALA/vodka-rdna | o VODKA para Radeon RX 6000/7000/9000 (RDNA 2–4), launcher próprio; v1.4.1-pre.2 (14/12) | issues e PRs no GitHub (#78: DCC/HTILE) | **nenhuma**; sai do VODKA v0.6.1 (`a3afc7a9e`) com 84 commits próprios |
 
 **Fora do ar desde 07/12** (as cópias locais ficam): `dexnom`, `nvidia`, `razda` e `rx580` respondem 403; `eikkapine`,
 `jaxe` e `vktory` não existem mais. O `nvfj` (espelho do `nvidia`) segue de pé.
@@ -671,3 +672,49 @@ parados. Remotos novos, todos do GitHub: `oldwolf` (bymsec/victory-rx580), `pasc
 - `lobomfz` e `vodka`: RT por hardware (meshlets na BVH).
 - DirectMesh: RADV/Linux; só a ideia de continuar um draw que transborda em vez de cortá-lo.
 - Citados e não baixados: frojo2211-ctrl/VIctory-RDNA1-Hybrid, DanShag/deVIant, agustinmorantes/FF7RebirthLegacyGPUCompat.
+
+## Revisão de 2026-12-14: VODKA v0.7.0–v0.7.3 e o `vodkardna`, trazido pelo usuário
+
+O VODKA ganhou 57 commits desde `b41937665` (v0.6.3) até `bd9b7c28d` (v0.7.3). A maior parte é launcher, Linux, DLSS 5 e
+frame generation. Há também um commit grande, `60e4ffd27` (v0.7.2-dev), que junta o "Whiskey" v0.1.1 de @frizzynero
+(bindings promovidos ao root signature, barreiras juntadas, "paired shadows", vetorização de `s_buffer_load`) com a
+memória e o RT. O `vodkardna` (VGLALALA, o mesmo autor do `revrdna3`) é o VODKA para Radeon RDNA 2–4. Os dois são da
+linha `larp` (crates `larp-*`) e não têm base em comum com a nossa. **Nenhum dos dois cita Polaris nem a RX 580.**
+Também atualizados nesta revisão: `larp`/`larpcity`, `nomesh` (12 branches novas), `lite`, `lobomfz`, `bogdy` e `minixs`.
+
+**O que serve aqui:**
+
+1. **Teste de profundidade antes do pixel shader, como o console faz.** O `DB_SHADER_CONTROL` do programa de pixel tem
+   o bit 12 (DEPTH_BEFORE_SHADER, o `[earlydepthstencil]` do HLSL). Sem export de profundidade, stencil ou cobertura,
+   o tradutor marca o DXIL com ForceEarlyDepthStencil (`lower::early_depth`).
+   - Está no `larp` desde a importação inicial (`85b5b41a9`, larp 1c2a608) e segue no VODKA. O nosso lia o registro
+     (`native.rs`) e não o usava.
+   - Sem a marca, a placa testa a profundidade depois de um programa que descarta pixels ou escreve em views: roda o
+     programa para pixels que o teste depois rejeita e guarda as escritas deles.
+   - Portado como `VICTORY_EARLY_DEPTH` (D-056). A medida está em MEASUREMENTS de 14/12.
+   - O VODKA ainda tem o `LARP_EARLY_DEPTH_RECOVER`, opcional, que marca também os programas "limpos" (sem descarte nem
+     views). Nesses o driver já testa antes por conta própria, então não foi portado.
+2. **DCC/HTILE preservados nas leituras** (`vodkardna` #78, `098203d4b`, opcional com `LARP_KEEP_SRV_LAYOUT=1`): render
+   targets lidos como textura ficam comprimidos. Lá isso vem pelas enhanced barriers (layouts); o nosso usa
+   `ResourceBarrier`. Fica como candidato: achar onde os nossos alvos passam por COMMON, que na AMD obriga a descomprimir.
+3. **VRAM de 8–10 GB** (`vodkardna` 1.4.1-pre.1, `9cd83d07b`): a pressão do streaming de texturas sobe até o nível 4
+   quando o uso passa do orçamento do Windows; slabs de 16 MiB em placas com menos de 10 GB; heaps vazias liberadas depois
+   de 1 s. O nosso código de memória é outro (`memory.rs`, `residency.rs`). Serve se a VRAM voltar a limitar; hoje o
+   limite é a placa e a thread de envio.
+4. **Soma de floats de 16 bits numa onda de 64 em que nem toda lane roda** (`50865a85b`, Lucas Reis, de larpcity #183
+   e #5459). O nosso `half_sum` recusa esse caso, e o programa então não é traduzido. É o rig facial (`CS_FormulaOperation`)
+   no RADV. Nas rodadas de 12/12 a recusa não aparece no console; portar se aparecerem rostos parados.
+
+**Sem uso aqui:**
+- As regras por hash (`LanePairs`, `WaveWide`, "paired shadows", os pré-passes do SSR) servem a placas de 32 lanes. Na
+  RX 580, com 64, a onda de 64 do console já cabe numa onda.
+- Os ~100 shaders reescritos à mão em `shaders/replace/*.hlsl` (incluindo os quatro "promovidos" com sidecars) são
+  shaders do jogo reescritos, e a regra nº 1 não os deixa entrar no repo.
+- Bindings promovidos e barreiras juntadas: o desenho de barreiras e descritores deles é outro (enhanced barriers, lotes
+  com "twins"), e esse é o lado da CPU, que tem teto de ~14 % no corte.
+- `7e2810013` (VGLALALA, de larp-amd `5414ec2`): troca um desvio sobre uma condição negada pelo desvio sobre a própria
+  condição, porque o compilador da AMD errava a primeira forma numa RX 7800 XT (o sol direto sumia). Essa forma só nasce
+  dos passes de otimização deles (`simplify_select_trees` e outros), que não temos.
+- Float rápido na AMD (`vodkardna`: 0x19; estrito na RDNA 2/3 por causa de manchas pretas de NaN): já escolhemos a forma
+  de float da GCN (D-049).
+- DLSS 5, FSR FG, XeSS, launcher, Linux e controles.

@@ -366,6 +366,9 @@ struct Lower<'a> {
     doubled: Option<[u32; 3]>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh as vertex shader: the group of the vertex being shaded
+    /// ([`Lower::mesh_vs_ids`]).
+    vs_group: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1914,6 +1917,8 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+use super::mesh_vs::{MESH_INDICES_ONLY, MESH_VS};
+
 thread_local! {
     /// Whether a mask operation on numbers read as data is the number it
     /// computes ([`with_mask_ops_on_numbers`]).
@@ -2158,6 +2163,9 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if super::depth::early_depth(&x.native.io, &x.outputs) {
+            s.flags |= flags::EARLY_DEPTH;
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -2371,7 +2379,29 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
-        if let StageIo::Ms(ms) = &x.native.io {
+        if let StageIo::Ms(ms) = &x.native.io
+            && MESH_VS.get()
+        {
+            // The vertex shader of the mesh program's draw ([`mesh_vs_on`]):
+            // no group, no counts and no primitives (the compute pass writes
+            // them); its one input is the vertex index.
+            s.mesh_vs = true;
+            s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.inputs = vec![SigElement {
+                name: "SV_VertexID".into(),
+                index: 0,
+                kind: 1,
+                comp: 5,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 1,
+                usage: 1,
+                half: false,
+            }];
+            // A barrier only orders LDS accesses, which refuse this form.
+            no_barrier.extend(0..p.blocks.len());
+        } else if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -2519,6 +2549,7 @@ impl<'a> Lower<'a> {
             partial_active: None,
             wave_base: None,
             flat: None,
+            vs_group: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -3202,6 +3233,9 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        if self.s.mesh_vs {
+            self.mesh_vs_ids().map_err(|w| unsupported(0, w))?;
+        }
         self.inputs()?;
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
@@ -3266,6 +3300,9 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         if self.s.pairs.is_some_and(|p| p.failed) {
             return Err(Stop::Unpair);
+        }
+        if self.s.mesh_vs && self.s.meets {
+            return Err(unsupported(0, "a mesh program as vertex shader whose threads meet or write memory"));
         }
         Ok(Lowered {
             wave_size,
@@ -3448,6 +3485,26 @@ impl<'a> Lower<'a> {
 
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
+        // Mesh as vertex shader: the group and the thread come from the
+        // vertex index ([`Lower::mesh_vs_ids`]); the title's mesh groups are
+        // one-dimensional.
+        if let (Some(g), Some(t)) = (self.vs_group, self.flat.filter(|_| self.s.mesh_vs)) {
+            let e = self.s.entry;
+            return Val::I32(match (opcode, c) {
+                (94, 0) => g,
+                (95, 0) => t,
+                (93, 0) => {
+                    let threads = match &self.x.native.io {
+                        StageIo::Ms(ms) => ms.threads,
+                        _ => 0,
+                    };
+                    let n = self.s.m.i32(threads);
+                    let first = self.s.m.bin(e, Bin::Mul, g, n);
+                    self.s.m.bin(e, Bin::Add, first, t)
+                }
+                _ => self.s.m.i32(0),
+            });
+        }
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
             self.s
@@ -5799,6 +5856,38 @@ impl<'a> Lower<'a> {
         g
     }
 
+    /// Mesh as vertex shader ([`mesh_vs_on`]): the group and the thread of
+    /// the vertex being shaded, from its index. The compute pass's triangles
+    /// name vertex `group * max_vertices + thread` (lane n writes vertex n).
+    fn mesh_vs_ids(&mut self) -> Result<(), Why> {
+        let StageIo::Ms(ms) = &self.x.native.io else {
+            return Err("a mesh vertex shader of no mesh program");
+        };
+        let (threads, max_vertices) = (ms.threads, ms.max_vertices);
+        if self.console_lanes || self.pad.is_some() || self.halves.is_some() || self.s.wave_size.is_some() {
+            return Err("a mesh program as vertex shader with console lanes");
+        }
+        // As the compute pass lays its groups out (`mesh_prologue` keeps the
+        // declared maxima when the outputs fit).
+        use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        if mesh_output_bytes(&self.s.outputs, &[], max_vertices, ms.max_primitives) > MESH_OUTPUT_LIMIT
+            || threads > 128
+            || max_vertices == 0
+        {
+            return Err("a mesh program as vertex shader past the host's limits");
+        }
+        let e = self.s.entry;
+        let (i32t, z, c0) = (self.s.t.i32, self.s.m.i32(0), self.s.m.i8(0));
+        let iu = self.s.m.undef(i32t);
+        let vid = self.s.op(e, "loadInput.i32", Attr::ReadNone, i32t, 4, &[z, z, c0, iu]);
+        let n = self.s.m.i32(max_vertices);
+        let group = self.s.m.bin(e, Bin::UDiv, vid, n);
+        let thread = self.s.m.bin(e, Bin::URem, vid, n);
+        self.vs_group = Some(group);
+        self.flat = Some(thread);
+        Ok(())
+    }
+
     /// Mesh: the thread's index in the group, which is its vertex and
     /// primitive index.
     fn mesh_thread(&mut self) -> V {
@@ -5824,9 +5913,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lane_index(&mut self) -> V {
-        if self.s.mesh.is_some() {
+        if self.s.mesh.is_some() || self.s.mesh_vs {
             // The console's lane: mesh code reads no other lanes, so host
-            // waves need not match the console's.
+            // waves need not match the console's (nor, mesh as vertex shader,
+            // be waves of one group).
             let f = self.mesh_thread();
             let m = self.s.m.i32(self.wave() - 1);
             return self.s.m.bin(self.s.entry, Bin::And, f, m);
@@ -10037,11 +10127,16 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readfirstlane_b32"
-                if inst
-                    .writes
-                    .first()
-                    .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
+                if self.s.mesh_vs
+                    || inst
+                        .writes
+                        .first()
+                        .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
             {
+                // Mesh as vertex shader: the lanes of a host wave are vertices
+                // of other groups, and the console compiler reads one lane of
+                // a value it holds the same in all (bymsec/victory-rx580
+                // `84b3f22a8`, meshemu's wave reads): the lane's own.
                 // A waterfall loop's read of a descriptor dword: the lane's own.
                 let a = s(self, 0)?;
                 int(self, a)
@@ -11403,7 +11498,7 @@ impl<'a> Lower<'a> {
                         return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                     }
                     self.s.flags |= flags::WAVE_OPS;
-                } else if self.s.mesh.is_none() {
+                } else if self.s.mesh.is_none() && !self.s.mesh_vs {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
@@ -13364,7 +13459,7 @@ impl<'a> Lower<'a> {
             return Err("a compressed export");
         }
         let guard = self.guard(b, i)?;
-        let mesh = self.s.mesh.is_some();
+        let mesh = self.s.mesh.is_some() || self.s.mesh_vs;
         let c = self.cur;
         if let Some(g) = guard
             && !mesh
@@ -13378,7 +13473,15 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
+            // Mesh as vertex shader: its compute pass writes the triangles.
+            if self.s.mesh_vs {
+                return Ok(());
+            }
             return self.emit_indices(e, guard);
+        }
+        // Mesh as vertex shader: its compute pass writes no vertices.
+        if mesh && self.s.mesh_as_compute && MESH_INDICES_ONLY.get() {
+            return Ok(());
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
@@ -13535,7 +13638,8 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (name, opcode) = match (mesh, primitive) {
+        // (Mesh as vertex shader: the vertex shader's own outputs.)
+        let (name, opcode) = match (mesh && !self.s.mesh_vs, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
@@ -13586,7 +13690,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
+            if mesh && !self.s.mesh_vs {
                 args.push(self.mesh_thread());
             }
             let void = self.s.t.void;
@@ -13638,11 +13742,13 @@ impl<'a> Lower<'a> {
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
         // (Run as compute, an index already names a record of all groups,
-        // so a bound of this group's vertices does not apply.)
+        // so a bound of this group's vertices does not apply. Mesh as vertex
+        // shader, it does: an unwritten vertex would be shaded as a thread the
+        // group has not.)
         let written = self
             .s
             .mesh
-            .filter(|_| !self.s.mesh_as_compute)
+            .filter(|_| !self.s.mesh_as_compute || MESH_INDICES_ONLY.get())
             .map(|m| {
                 m.max_vertices
                     .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
@@ -13661,13 +13767,14 @@ impl<'a> Lower<'a> {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let mut i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(first) = first {
-                i = self.s.m.bin(c, Bin::Add, i, first);
-            }
+            // (The group's own index, before its first vertex is added.)
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            if let Some(first) = first {
+                i = self.s.m.bin(c, Bin::Add, i, first);
             }
             *slot = i;
         }

@@ -1020,8 +1020,11 @@ pub fn mesh_compute(paths: Vec<PathBuf>, list: bool, jobs: Option<usize>) -> Res
         victory_shader::emit::set_host_min_wave(min);
     }
     let mut containers = 0usize;
+    let (mut pixel, mut depth_first, mut depth_first_kill) = (0usize, 0usize, 0usize);
     let mut mesh = 0usize;
     let mut translated = 0usize;
+    // Of them, drawn by the mesh program as vertex shader (`VICTORY_MESH_VS=1`).
+    let mut as_vertex_shader = 0usize;
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     let mut vertices = 0u64;
     let mut primitives = 0u64;
@@ -1052,6 +1055,18 @@ pub fn mesh_compute(paths: Vec<PathBuf>, list: bool, jobs: Option<usize>) -> Res
                 let Ok(programs) = native_programs(dxil.data) else {
                     continue;
                 };
+                // Pixel programs the console depth-tests first (bit 12, no
+                // depth/stencil/coverage export), and of those the ones
+                // that discard (bit 6, KILL_ENABLE): `VICTORY_EARLY_DEPTH`.
+                for p in &programs {
+                    if let victory_shader::native::StageIo::Ps { db_shader_control: c, .. } = &p.io {
+                        pixel += 1;
+                        if c & 1 << 12 != 0 && c & (0b111 | 1 << 8) == 0 {
+                            depth_first += 1;
+                            depth_first_kill += usize::from(c & 1 << 6 != 0);
+                        }
+                    }
+                }
                 if !programs.iter().any(|p| p.stage == HwStage::Ms) {
                     continue;
                 }
@@ -1059,6 +1074,7 @@ pub fn mesh_compute(paths: Vec<PathBuf>, list: bool, jobs: Option<usize>) -> Res
                 match victory_shader::emit::translate_mesh_as_compute(&bytes) {
                     Ok(f) => {
                         translated += 1;
+                        as_vertex_shader += usize::from(f.vs_mesh);
                         vertices += u64::from(f.layout.max_vertices);
                         primitives += u64::from(f.layout.max_primitives);
                         threads += u64::from(f.layout.threads);
@@ -1097,11 +1113,15 @@ pub fn mesh_compute(paths: Vec<PathBuf>, list: bool, jobs: Option<usize>) -> Res
         }
     }
     println!("containers   {containers}");
+    println!("pixel        {pixel} programs, {depth_first} depth-tested first ({depth_first_kill} of them discard)");
     println!("mesh         {mesh} programs");
     println!(
         "as compute   {translated} translated, {} failed",
         mesh - translated
     );
+    if victory_shader::emit::mesh_vs_on() {
+        println!("as vertex    {as_vertex_shader} drawn by the mesh program as vertex shader (VICTORY_MESH_VS=1)");
+    }
     if translated > 0 {
         let n = translated as f64;
         println!(

@@ -16,6 +16,86 @@ use super::bitcode::{Attr, Bin, Cast, Term, V};
 use super::container::SigElement;
 use super::shader::{MESH_OUT_SPACE, Shader};
 
+thread_local! {
+    /// Mesh as vertex shader ([`mesh_vs_on`]): the mesh program is lowered as
+    /// the vertex shader of its draw ([`with_mesh_vs`]).
+    pub(super) static MESH_VS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Mesh as vertex shader: the mesh program run as compute writes its
+    /// triangles alone, no vertices ([`with_mesh_indices`]).
+    pub(super) static MESH_INDICES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_MESH_VS=1` (off by default): a mesh program run as compute whose
+/// threads never meet (no LDS, barrier, wave or quad operation, store or
+/// atomic) also runs as the vertex shader of its draw (`lower`'s
+/// `mesh_vs_ids`), in place of the one this module makes, and its compute
+/// pass writes only the triangles. The vertex math moves from the compute
+/// pass, where it ran in waves alone on the card, to the vertex shader's
+/// waves, beside the pixel work. A vertex the program would write is the
+/// vertex shader's `SV_VertexID`: the group's first vertex plus the thread.
+///
+/// The idea and its conditions are bymsec/victory-rx580's `84b3f22a8` ("Mesh
+/// as vertex shader: +20 % fps on RX 580"), after the meshemu scheme of
+/// JimmyMcThiccus/FF7-Rebirth-Mesh-Shaderless-patch ("ABI v7") and
+/// cicicitroen/pascal-gtx10.
+pub fn mesh_vs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_VS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_MESH_VS_PART=<mask>:<value>` (hexadecimal; `!` first for the
+/// others): with [`mesh_vs_on`], only the mesh programs whose logged hash
+/// (the first 8 bytes of the container's BLAKE3) has `hash & mask == value`
+/// take the vertex-shader form, to find by halves one that draws wrong in
+/// it. Unset or unreadable: all of them.
+pub fn mesh_vs_takes(hash: &str) -> bool {
+    static PART: std::sync::OnceLock<Option<(bool, u64, u64)>> = std::sync::OnceLock::new();
+    let part = PART.get_or_init(|| {
+        let v = std::env::var("VICTORY_MESH_VS_PART").ok()?;
+        let v = v.trim();
+        let (others, v) = v.strip_prefix('!').map_or((false, v), |rest| (true, rest));
+        let (mask, value) = v.split_once(':')?;
+        let mask = u64::from_str_radix(mask.trim(), 16).ok()?;
+        let value = u64::from_str_radix(value.trim(), 16).ok()?;
+        Some((others, mask, value))
+    });
+    let Some((others, mask, value)) = *part else {
+        return true;
+    };
+    u64::from_str_radix(hash, 16).map_or(true, |h| (h & mask == value) != others)
+}
+
+thread_local! {
+    /// The mesh program keeps the compute form alone ([`without_mesh_vs`]).
+    pub(super) static NO_MESH_VS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `translate` without the vertex-shader form ([`mesh_vs_takes`]).
+pub(super) fn without_mesh_vs<R>(translate: impl FnOnce() -> R) -> R {
+    let before = NO_MESH_VS.replace(true);
+    let result = translate();
+    NO_MESH_VS.set(before);
+    result
+}
+
+/// Runs `translate` lowering a mesh program as the vertex shader of its draw
+/// ([`mesh_vs_on`]).
+pub(super) fn with_mesh_vs<R>(translate: impl FnOnce() -> R) -> R {
+    let before = MESH_VS.replace(true);
+    let result = translate();
+    MESH_VS.set(before);
+    result
+}
+
+/// Runs `translate` lowering a mesh program as compute that writes its
+/// triangles alone ([`mesh_vs_on`]).
+pub(super) fn with_mesh_indices<R>(translate: impl FnOnce() -> R) -> R {
+    let before = MESH_INDICES_ONLY.replace(true);
+    let result = translate();
+    MESH_INDICES_ONLY.set(before);
+    result
+}
+
 /// Writes the four-dword record elements `elements` of the raw buffer
 /// `t<register>` at byte `base` as outputs `first..`.
 fn copy_record(s: &mut Shader, register: u8, base: V, elements: &[SigElement], first: usize) {

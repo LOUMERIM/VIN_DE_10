@@ -463,6 +463,19 @@ _Atualizado em 2026-12-11 (as ideias do VODKA medidas: threads de lista em metad
     streaming (`VICTORY_TILE_HEAP_MB`); `lite`/`lobomfz` trazem cortes de CPU na thread que envia e na varredura.
 
 ## Próximo (nesta ordem)
+000. **Feito em 14/12: fontes de novo (VODKA v0.7.x e o `vodkardna`, FONTES) e a frente dos meshes.** Commits locais,
+   sem push: `9536c64b4` (teste de profundidade antes do pixel shader, `VICTORY_EARLY_DEPTH`, ligado, neutro: D-056),
+   `e97fda916` (`VICTORY_MESH_VS_PART`, busca por metades), `0c4f25267` (`VICTORY_SKIP_SHADOW_MESH`, sombras distantes do
+   sol sem os draws de mesh, +1 a +4 %, desligado: D-057, escolha do usuário). **O mesh como vertex shader tem a imagem
+   certa** (o vidro "sumido" de 12/12 era o personagem em outra pose), **mas não ganha fps**: 11,39 contra 11,54 de média,
+   com os mesmos draws (D-055 revista; fica desligado). A seguir: preparar um release do VIN_DE_10 (pedido do usuário,
+   publicar só com o ok dele). Na frente dos meshes, falta medir quanto do tempo da placa o fallback toma de fato
+   (`rtstamps` `MeshAlone`/runs) antes de outra aposta; a fila de compute (async) segue como a aposta grande.
+00. **(12/12, superado em 14/12) mesh como vertex shader** (`VICTORY_MESH_VS=1`, D-055, MEASUREMENTS de 12/12, manhã; commit local
+   `9ad7dc532`, sem push). 98 % dos programas se qualificam. No jogo some pelo menos um draw (o vidro fosco da janela da
+   cela, nas capturas `cap-mvs1-k`/`cap-mvs0-k` em `D:\gtavilow-data\capture`), e o jogo desenha metade dos draws. Achar
+   os pipelines que param de desenhar (um `VICTORY_MESH_VS` por hash, ou comparar os draws dos dois modos num mesmo
+   quadro) e medir de novo. Publicado também o [VIN_DE_10](https://github.com/LOUMERIM/VIN_DE_10) (VISAO-GERAL).
 0. **Feito em 11/12: as ideias do VODKA** (FONTES, MEASUREMENTS, D-052). Threads de lista em metade das CPUs lógicas
    (6: 11,55 fps contra 11,25 com 8, no corte). Neutros: o build (LTO "fat" + `x86-64-v3` +1,3 %), o tearing, o
    `Present` à parte, os subnormais zerados. Densidade 0,5 de pessoas e carros (`VICTORY_CROWD`/`VICTORY_TRAFFIC`):

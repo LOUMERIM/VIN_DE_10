@@ -56,6 +56,29 @@ As ferramentas do Claude rodam numa sandbox: o que ele grava fora das pastas da 
 procura lá primeiro), cópia do `msvc-env.ps1` em `.local\`, e cada rodada grava `console.txt` ao lado
 do `memwatch.csv` (a pasta de rodadas fica em `D:\`, gravada pelo processo do usuário e legível pelo Claude).
 
+**D-057 (2026-12-14). As sombras distantes sem os draws de mesh ficam como opção, desligada; a escolha é do usuário**
+(`VICTORY_SKIP_SHADOW_MESH=1` ou `keep=N`; do nomesh patch do darner via PR #381 do VODKA). Medido no corte: +1 a +4 %
+(11,73/11,78 contra 11,63/10,93), trocando as sombras distantes do cenário. É uma troca de qualidade, como a densidade de
+pessoas (decisão 1 da VISAO-GERAL), então não entra no perfil low sem o usuário.
+
+**D-056 (2026-12-14). O teste de profundidade antes do pixel shader fica ligado, mesmo sem ganho de fps**
+(`VICTORY_EARLY_DEPTH`, padrão ligado; do `larp` `85b5b41a9`, como o VODKA mantém; commit `9536c64b4`). O tradutor marca
+com ForceEarlyDepthStencil os 3 023 programas de pixel que o console testa antes (bit 12 do `DB_SHADER_CONTROL`, sem
+export de profundidade, stencil ou cobertura). Medido no corte (MEASUREMENTS, 14/12): ligado 11,42/11,61, desligado
+11,56/11,46 fps. É neutro porque o driver da AMD já testa antes nos programas que descartam (re-Z). Fica ligado porque é
+o comportamento do console. `=0` volta ao de antes, e o cache de shaders de antes vale para o `=0`.
+
+**D-055, revista em 14/12: o mesh como vertex shader fica desligado porque não ganha fps.** A imagem está certa: o vidro
+"sumido" de 12/12 era o personagem em outra pose, porque a comparação foi com outro instante do jogo. Medido alternado com
+o build de 14/12: ligado 11,32/11,30/11,56, desligado 11,57/11,42/11,63 fps, com os mesmos draws por quadro
+(MEASUREMENTS, 14/12, noite). `VICTORY_MESH_VS_PART` (commit `e97fda916`) fica como ferramenta de busca.
+
+**D-055 (2026-12-12). O mesh como vertex shader fica atrás de um switch, desligado, até a imagem sair inteira**
+(`VICTORY_MESH_VS=1`; porte da ideia de bymsec/victory-rx580 `84b3f22a8`; commit local `9ad7dc532`, sem push). 98 % dos
+programas de mesh se qualificam. No jogo, com o modo ligado, o jogo desenha metade dos draws, e o vidro fosco da janela
+da cela some (MEASUREMENTS de 12/12, manhã). Os 11,5–13 fps dessas rodadas não contam como ganho enquanto a carga for
+outra. Próximo passo: achar os pipelines que param de desenhar.
+
 **D-054 (2026-12-12). O renderer port 2 e o port RT ficam desligados; o custo fixo de cada envio não tem um alvo
 único.** Medido no corte (MEASUREMENTS, 12/12), alternado: `VICTORY_PORT_DESCRIPTORS=1` deu 11,60/11,66 contra 11,59 fps,
 e `VICTORY_PORT_RT=1` 11,25/11,44 contra 11,65/11,50. Os envios que esperam ~50 ms por todos os voos (0,15–0,31 por
