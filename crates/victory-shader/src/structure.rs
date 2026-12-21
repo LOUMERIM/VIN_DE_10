@@ -1444,6 +1444,47 @@ mod tests {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
     }
 
+    /// Diagnostics: the vector instructions of real programs left with a
+    /// guard (each a select of the old value per register written, in the
+    /// translation), by name. `VICTORY_GUARD_FILES`: console containers,
+    /// separated by `;` (game files: outside the repository).
+    ///
+    /// `cargo test -p victory-shader --lib guards_left_in_programs -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads the console containers VICTORY_GUARD_FILES names"]
+    fn guards_left_in_programs() {
+        let Ok(list) = std::env::var("VICTORY_GUARD_FILES") else {
+            return;
+        };
+        for path in list.split(';').filter(|p| !p.is_empty()) {
+            let data = std::fs::read(path).unwrap();
+            let c = crate::Container::parse(&data).unwrap();
+            let part = c.part(crate::FourCC::DXIL).unwrap();
+            for np in crate::native_programs(part.data).unwrap() {
+                let p = ir::build(&np.code, np.wave64, np.vgprs).unwrap();
+                let s = structure(&p).unwrap();
+                let mut vector = 0;
+                let mut by: HashMap<&str, usize> = HashMap::new();
+                for (b, block) in p.blocks.iter().enumerate() {
+                    for (i, inst) in block.insts.iter().enumerate() {
+                        let name = inst.name();
+                        if name.starts_with("s_") {
+                            continue;
+                        }
+                        vector += 1;
+                        if s.guards[b][i].is_some() {
+                            *by.entry(name).or_default() += 1;
+                        }
+                    }
+                }
+                let mut top: Vec<_> = by.iter().collect();
+                top.sort_by_key(|&(n, k)| (std::cmp::Reverse(*k), *n));
+                let all: usize = by.values().sum();
+                println!("{path}: {all} of {vector} vector instructions guarded; {top:?}", top = &top[..top.len().min(12)]);
+            }
+        }
+    }
+
     /// The search of [`Bools::meet`] with every case split made anew, as it
     /// was before [`Meets`].
     fn meet_anew(b: &Bools, mut all: Vec<(Bool, bool)>, budget: &mut usize) -> bool {

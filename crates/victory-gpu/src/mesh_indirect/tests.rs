@@ -156,6 +156,7 @@ fn run(
             count.map(|_| base + count_at as u64),
             commands,
             None,
+            0,
         );
         list.ResourceBarrier(&[transition(
             &out,

@@ -25,6 +25,11 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// The sine and cosine of turns (`v_sin_f32`, `v_cos_f32`), a child module
+/// so it shares the emitter's state.
+#[path = "trig.rs"]
+mod trig;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -1893,7 +1898,7 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
         super::rdna_float()
     } else {
-        super::gcn_float() & (super::rdna_float() | super::rdna::PLAIN | super::rdna::NAN0)
+        super::gcn_float() & (super::rdna_float() | super::rdna::PLAIN | super::rdna::NAN0 | super::rdna::TRIG)
     }
 }
 
@@ -4952,32 +4957,6 @@ impl<'a> Lower<'a> {
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
         self.s.m.select(c, over, k, r)
-    }
-
-    /// Sine, or cosine, of an angle in turns, as the hardware takes it. The
-    /// whole turns are taken off first (`x - round_even(x)`, exact, within
-    /// half a turn), so a large angle keeps its fraction; scaling to radians
-    /// first rounds it away. A zero passes unreduced (the sine of -0 is -0).
-    /// The sine of a half turn and the cosine of a quarter turn are exactly
-    /// +0 on the hardware, where the host's function of the rounded angle
-    /// gives about 1e-7. Infinities and NaN give NaN.
-    /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2π (a last-place difference).
-    fn trig_turns(&mut self, x: V, cosine: bool) -> V {
-        let c = self.cur;
-        let zero = self.s.m.f32(0);
-        let whole = self.unary(26, x);
-        let part = self.s.m.bin(c, Bin::Sub, x, whole);
-        let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
-        let part = self.s.m.select(c, is_zero, x, part);
-        let k = self.s.m.f32(TWO_PI.to_bits());
-        let angle = self.s.m.bin(c, Bin::Mul, part, k);
-        let r = self.unary(if cosine { 12 } else { 13 }, angle);
-        let at = if cosine { 0.25f32 } else { 0.5 };
-        let at = self.s.m.f32(at.to_bits());
-        let size = self.unary(6, part);
-        let exact = self.s.m.cmp(c, pred::OEQ, size, at);
-        self.s.m.select(c, exact, zero, r)
     }
 
     /// The high dword of a 32 × 32-bit product.
@@ -11480,13 +11459,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -11501,7 +11484,18 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() && !self.s.mesh_vs {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 {
+                    // Ported from VGLALALA/vodka-rdna c5b65d785 (#141, LiquidChrist), a port of
+                    // larpcity/larp#2257 (popgirl993): a wave32 program's own lane is 0 to 31,
+                    // and a host wave of 64 (the RX 580's pixel waves) is two of its waves.
+                    // Left as the host's lane, the count stopped at 32 in the whole upper half.
+                    // The glass program b37565055f2f7d3b takes the low bits of that number plus
+                    // a frame counter as the corner of the light grid's cell it reads: 4 rows
+                    // of every 8 read one corner, and windows showed bands. Nothing changes in
+                    // a host wave of 32.
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {

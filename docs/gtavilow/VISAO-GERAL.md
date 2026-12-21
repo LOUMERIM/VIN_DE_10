@@ -1,7 +1,327 @@
-# Visão geral do desempenho (14/12/2026)
+# Visão geral do desempenho (20/12/2026, noite)
 
-A anterior (11/12) está no histórico do git. Números detalhados em MEASUREMENTS (10 a 14/12); decisões em DECISIONS
+## Diagnóstico geral, segunda rodada (20/12, tarde): mais 10 coisas difíceis de achar
+
+Cruzando os tempos da placa por trecho (`segflip0-k`), a linha do tempo (`tlscan-k`) e as linhas do console de hoje. Em
+ordem do que pesa para os 20 fps:
+
+1. **Os programas de mesh que rodam sozinhos custam ~4 ms de placa por quadro.** É o preço do conserto do item 6 de
+   hoje: 77 chamadas por quadro de quatro programas grandes rodam cada uma sozinha, com as três esperas da placa cada.
+   Em 18/12 não havia nenhuma. Dar a esses programas uma fatia do tamanho que eles pedem (~20 MB) deixaria juntá-los de
+   novo.
+   **Feito (noite, D-069):** fatia de 32 MiB para eles, 0 chamadas sozinhas, a placa −2,1 ms por quadro (52,3 contra 54,4).
+2. **Reproteger páginas custa 22,7 ms de CPU por quadro** (299 blocos por quadro, ~76 µs cada `VirtualProtect`: cada
+   chamada faz todos os núcleos esvaziarem a tradução de endereços). Aparece na corrente crítica das threads do jogo
+   (2,1 ms). Juntar blocos vizinhos numa chamada só deve cortar a maior parte.
+   **Medido (noite, D-070):** os vizinhos já iam juntos; os ~290 são escritos uma vez por quadro. Deixá-los abertos
+   (`VICTORY_GUARD_HOT` com folga maior) dobra as cópias para a placa e tira 11 % do fps. Fica como está.
+3. **As 6 threads que gravam as listas do jogo usam ~3,5 núcleos** (39 mil chamadas por quadro, ~7 µs cada, 266–280 ms
+   de CPU), e as threads do jogo ficam ~10 ms por quadro acordadas esperando núcleo. Dar a elas prioridade menor que as
+   do jogo, ou baratear o `bind_as`, alivia a corrente crítica.
+   **Medido (noite, D-070):** prioridade menor (`VICTORY_THIN_PRIORITY=-1`) corta 40 % das esperas do título nas travas,
+   mas o fps não muda, porque de dia a placa está 88–92 % ocupada. Desligada até a placa deixar de ser o muro.
+4. **O fechamento das listas do jogo espera 6,6 ms por quadro pela passada nas vistas do heap** (a thread ao lado gasta
+   25,7 ms por quadro nela). É o "Close" de 5–7 ms das threads de lista.
+   **Medido (noite):** de 23 ms por passada, ~17 ms são o olhar nos ~35 mil slots nas 4 threads (~2 µs de CPU cada).
+   Corte de CPU: só rende fps quando a placa deixar de ser o muro.
+5. **A thread de envio espera a placa 9–12 ms por quadro para ler memória do jogo** (uma cópia do jogo, feita pela placa,
+   que a CPU precisa ler, a cada ~2 quadros, ~20 ms cada vez; mais 2–7 ms por um fill no anel de constantes). Depois de
+   cada espera a placa fica parada atrás da thread.
+6. **O write watch percorre 1,5 GB por quadro para achar ~7 MB escritos** (221 perguntas, 7,4 ms). Faixas a até 8 MB uma
+   da outra viram uma pergunta só, e o kernel percorre as páginas do meio. Uma distância menor pode baratear.
+7. **88 % dos refreshes não copiam nada** (7 628 de 8 616 por quadro; 15,8 ms ao todo). Pular antes as cópias que já se
+   sabe limpas tira o custo da chamada.
+8. **~1,1 GB do orçamento da placa fica sem uso enquanto ~11 mil texturas esperam em tamanho pequeno.** A regra de espaço
+   para em 90 % do orçamento e ainda guarda espaço para render targets; 30 mil texturas foram feitas pequenas por falta
+   de espaço. Imagem, não fps.
+9. **A memória nova da placa ainda espera ~16 ms por segundo** (~100 esperas por segundo, a maior 43 ms): engasgos.
+10. **O nosso trabalho na placa soma ~4,8 ms por quadro**: os vãos entre os trabalhos do jogo 3,2 ms (493 vãos, onde
+    ficam as nossas barreiras; ~430 transições de estado por quadro nos prelúdios) e a comparação das cópias 1,6 ms.
+
+Continuam abertos da primeira lista: o 7 (sombras das lâmpadas com 1 onda por SIMD) e o 9 (a lista de compute que esvazia
+a placa). O item 8 da primeira lista (`VICTORY_MESH_FLIP`) ficou inconclusivo e desligado.
+
+## O que mudou em 20/12, à noite: a placa 2 ms mais leve, e os cortes de CPU esperam a placa
+
+- **Feito e enviado (D-069):** os programas de mesh grandes voltaram às rodadas seguradas, com fatia de 32 MiB. São 0
+  chamadas sozinhas, e a placa faz 52,3 ms por quadro contra 54,4.
+- **Medido e desligado (D-070):**
+  - deixar abertos os blocos quentes dos guardas (`VICTORY_GUARD_HOT`) não muda nada. Com a folga maior, dobra as cópias
+    para a placa e tira 11 %;
+  - prioridade menor nas threads de lista (`VICTORY_THIN_PRIORITY=-1`) corta 40 % das esperas do jogo nas travas, mas o
+    fps fica igual.
+- **A conclusão da noite:** de dia a placa fica 88–92 % ocupada. Os cortes de CPU (itens 2, 3, 4, 6 e 7) não aparecem no
+  fps enquanto ela for o muro. O nosso trabalho na placa (item 10) rende no máximo 1–2 ms: os vãos são as barreiras do
+  próprio jogo.
+- **O que mais pode mexer na placa, nesta ordem:**
+  1. as sombras das lâmpadas com 1 onda por SIMD (item 7 da primeira lista), no tradutor de shaders;
+  2. a placa parada atrás da thread de envio depois de cada leitura de memória do jogo (item 5);
+  3. a sua escolha que falta: o item 8 (mais orçamento de placa para texturas, imagem).
+- **A escala 0,4 entrou no perfil low** (D-071, sua escolha, para não mexer mais) e saiu o release v0.2.0 do VIN_DE_10.
+- Commits locais `cf711473c` e `c442f40c4`, não enviados ao vilowka, porque nada deles mudou o fps.
+
+## O que mudou em 20/12, à tarde: a fila de texturas, e a placa é o muro
+
+- **A fila de texturas não trava mais as outras threads por muito tempo** (D-068, em todos os perfis). Uma vez por quadro
+  a passada de texturas percorria ~30 mil entradas com a trava presa, e cada vista de textura nova esperava. Agora ela
+  percorre de 1 024 em 1 024, soltando a trava entre os pedaços. As esperas por essa trava caem ~40 %, e a thread de envio
+  espera os registros dos heaps 4 ms por quadro em vez de 8. O fps ficou igual (12,4–12,5 de dia nos dois lados).
+- **Medi onde a placa espera a thread de envio:** só ~8 ms por quadro (os refreshes ~4, as cópias na placa ~1,6, os
+  registros dos heaps ~1). De dia a placa trabalha ~72 ms por quadro, ~90 % do quadro. **Mesmo com a thread de envio
+  perfeita o ganho máximo seria ~10 %.** Para os 20 fps a placa precisa trabalhar ~30 % menos.
+- **O write watch** (6,5 ms por quadro na thread de envio) está no piso do kernel: as duas formas de baratear já tinham
+  sido medidas e não rendem.
+- **Próximo:** a placa. Por peso: os grupos de mesh (6,4 ms + 2,3 dos draws deles + as esperas entre grupos, item 8), o
+  `22f49712` (6,1 ms; com menos registradores rodaria 3 ondas em vez de 2) e as sombras das lâmpadas (1 onda, item 7).
+  Cortes de imagem (escala 0,4, configurações) também cortam a placa, mas só entram se você escolher.
+
+## O que mudou em 20/12, de manhã: o lock das guardas e o objeto de mesh que sumia
+
+- **Entrou no perfil low o lock das guardas dividido** (`VICTORY_PORT_GUARD=1`, D-066). As esperas por ele caem de ~100
+  para ~20 ms por quadro somando as threads (as do jogo, nas faltas de página, de ~83 para ~19), e os refreshes da thread
+  de envio perdem ~4 ms. O fps não mudou: nessas partidas a placa ficou 87–90 % ocupada, então ela também é muro agora.
+  Entra assim mesmo porque libera quase um núcleo de uma CPU cheia e encurta a thread de envio.
+- **O objeto de mesh que sumia a cada quadro voltou** (item 6, `VICTORY_MESH_BIG`, D-067): nenhum registro roda vazio
+  (eram ~1,1 por quadro). Custa 115–150 chamadas por quadro rodando sozinhas e o fps fica igual.
+- **A linha do tempo da thread de envio** mostrou onde ela espera: 8 ms por quadro pelos registros dos heaps (a thread
+  deles faz ~17 mil vistas por quadro de novo) e 5 ms pelas threads que dividem os refreshes. As threads que gravam as
+  listas do jogo usam 2,4 núcleos, a maior parte no caminho de mesh indireto.
+- **O fps de dia fica ~10 % abaixo do da madrugada** (12,4 contra 13,8), com a placa igualmente ocupada: o PC está em
+  uso. Comparo só partidas alternadas no mesmo lote.
+- **Próximo:** os registros dos heaps (copiar uma vista já feita em vez de criá-la de novo), o custo das gravações de
+  lista e, de novo, a placa.
+
+## Onde estamos (19–20/12)
+
+- **O fps segue em 13,3–13,8** no corte. Rodadas iguais variam de 13,0 a 13,8, então um ganho de 2–3 % some no ruído; meço
+  pelas divisões de tempo da placa e da thread de envio.
+- **A thread de envio é o muro.** Com a placa bem aliviada (escala 0,33, tudo no mínimo e os dois passes mais pesados
+  desligados, só para medir) o jogo dá **14,46 fps** e a placa fica 21 ms por quadro parada esperando a thread. A thread
+  trabalha ~59–62 ms por quadro (refreshes 14–19, cópias na placa ~8,5, write watch ~7, bytes sob os voos ~5–7,
+  planejamento ~5–7, esperas pelos registros dos heaps ~6). **Para 20 fps a thread precisa cair ~30 % e a placa ~25 %.**
+  Os cortes de imagem sozinhos não passam de ~14,5.
+- **Entrou no perfil low** (D-064, commits locais): a comparação das cópias na placa só onde o heap grande mudou (a placa
+  gasta 1,5 ms nisso, contra 3,0), o fill do anel de constantes sem esvaziar a placa (+2,2 %), e as recusas do kernel ao
+  write watch lembradas (~125 perguntas por quadro a menos). A imagem com o perfil novo é a mesma (`cap-new19-k`).
+- **Medido e descartado:** grupos de mesh maiores (o custo por chamada não muda, 768 MB de VRAM), juntar as conversões do
+  mesh (0,09 µs cada), o write watch sem o reset do kernel (`ASK_NORESET`: a pergunta fica mais cara), o fill no modo 1.
+- **O otimizador do VODKA:** compilei o tradutor deles e traduzi os nossos passes pesados. Contra a nossa tradução no
+  modo exato ele dá +0,6 % de instruções no total (de −55 % a +44 % por passe); contra o nosso perfil low de hoje a
+  nossa sai bem menor. Portar tudo não reduziria instruções. Um padrão deles é melhor (o identificador da thread nos
+  shaders pequenos: 119 contra 263 instruções no `a25ed0e3`) e fica para investigar.
+- **O perfil low novo inteiro** (D-064 e D-065) contra o de 18/12, alternado: **13,78/13,72 contra 13,44/13,41 fps (+2,4 %)**.
+  Enviado ao `vilowka` (`fase/1-unificacao`). D-065: os allocators das nossas listas resetados fora da thread de envio
+  (a placa parada atrás dela −3 ms por quadro) e só texturas esperando ficar residentes (−70 % das esperas).
+
+## Diagnóstico geral: as 10 coisas mais difíceis de achar
+
+O que só aparece cruzando medidas, em ordem do que pesa:
+
+1. **A thread de envio limita tudo a ~14,5 fps** (`ceil-k`). Por isso todos os cortes de imagem de 17/12 pararam em ~14:
+   aliviada a placa, ela espera a thread. É o trabalho principal daqui para a frente.
+2. **A memória nova da placa espera ficar residente ~3 100 vezes por minuto** durante o jogo: ~3,6 s de espera por
+   minuto, ~5 ms por quadro, picos de 51 ms (engasgos), parte na thread de envio. **Melhorado** (D-065): com
+   `VICTORY_WAIT_RESIDENT=textures` (só texturas esperam) as esperas caem ~70 %.
+3. **Um fill de 384 bytes esvaziava a placa a cada quadro:** o anel de constantes do título fica no heap de 174 MB que os
+   shaders declaram escrito inteiro, e cada fill esperava todos os voos. Corrigido (`VICTORY_FILL_TITLE=2`).
+4. **A comparação das cópias na placa era um heap só:** 94 % dos 380 MB lidos por quadro, para achar ~48 pedaços mudados.
+   Corrigido (`VICTORY_HOT_COMPARE`).
+5. **O kernel recusava as mesmas ~200 perguntas por quadro** ao write watch. Corrigido (`VICTORY_KEEP_REFUSALS`).
+6. **Um objeto de mesh some a cada quadro:** um registro indireto por quadro pede mais grupos do que cabem na fatia de
+   4 MB (um programa ocupa 44,5 KB por grupo, cabem 94, e chega-se a pedir 462) e é descartado inteiro. É geometria
+   faltando, não custo. **Corrigido** (D-067): o programa que não coube roda as chamadas seguintes sozinho, com todo o
+   espaço; nenhum registro vazio mais.
+7. **As sombras das lâmpadas rodam com 1 onda por SIMD:** os passes `5cf00dc3` e `0a5ecfee` usam 240–256 registradores
+   (o console, ~87), 1,9 ms por quadro sem esconder a latência da memória.
+8. **O fim de cada grupo de mesh aparece no draw seguinte:** os stamps da AMD são escritos quando o comando chega, então o
+   esvaziamento do grupo cai no draw depois dele (~25 µs × 105 por quadro). O caminho de mesh custa ~9 ms, não os 6,5
+   que os grupos mostram.
+9. **Uma lista de compute por quadro esvazia a placa inteira:** a espera de valor no começo dela (o compute assíncrono do
+   console, aqui na mesma fila) aparece como 7,6 ms de "começo de lista", que é o fim do trabalho de desenho antes dela.
+10. **A CPU está cheia:** 8,2 dos 12 núcleos lógicos ocupados; as threads que gravam as listas do título usam 2,7
+    núcleos, tanto quanto o próprio jogo. A thread de envio divide o núcleo com elas. **Melhorado:** o reset dos
+    allocators saiu da thread de envio (D-065) e o lock das guardas dividido (D-066) devolve quase um núcleo às threads do
+    jogo; threads acordadas ainda esperam núcleo ~11 ms por quadro.
+
+Fora da lista, mas útil: os ~243 draws descartados por quadro são do construtor de ray tracing (desligado de propósito) e
+dos passes pulados de propósito; não há falha escondida ali.
+
+
+## O que mudou em 18/12, à noite: a tradução dos shaders
+
+- **O console não guarda o shader "alto nível":** só o código de máquina da placa dele. Nosso tradutor reconstrói o
+  shader a partir disso, e o compilador da AMD compila de novo. Comparei os passes pesados: a nossa versão sai com 17 a
+  69 % mais instruções que a do console.
+- **Seno e cosseno custavam ~10 instruções cada** (uma no console). Tirei duas checagens de casos extremos que não mudam
+  nada visível (D-063, ligado no perfil low): o passe mais pesado caiu de 6,11 para 5,85 ms por quadro na placa, com a
+  imagem igual. Isso provou que esses passes são limitados pela conta: menos instruções, menos tempo.
+- **O resto da sobra é miúdo** (as instruções de cubemap das sombras das lâmpadas, as contas de endereço das tabelas) ou
+  vem do próprio conjunto de instruções da RX 580, não de nós.
+- A primeira partida depois dessa mudança recompila todos os shaders (alguns minutos lentos, uma vez).
+- **Próximo:** os refreshes da thread de envio, como você pediu.
+
+
+## O que mudou em 18/12, à tarde: a placa trabalha menos, e a thread de envio volta a ser o limite
+
+O rumo que você deu: a placa primeiro, depois a thread de envio, até 20 fps; depois estabilizar, baixar a VRAM, FSR e
+30 travados.
+
+- **Grupos de mesh maiores** (D-061, ligado por padrão): o fallback de mesh junta as chamadas em grupos, e cada grupo
+  custa três esperas da placa. Os grupos eram cortados por trocas de stencil, topologia e índice que não precisavam
+  cortar. Agora são 107 grupos por quadro em vez de 238, e a placa faz ~3 ms a menos por quadro. A imagem ficou igual.
+  **O fps não mudou** (13,3–13,6 dos dois lados): a placa agora espera mais a thread de envio.
+- **A fila de compute do jogo é pequena:** ~3,3 ms dos ~65 ms da placa. Rodá-la ao lado do desenho ganharia no máximo
+  ~5 %, para uma reescrita grande. Ficou para depois (D-062).
+- **O que é nosso na placa é só ~6 ms** (comparar as cópias 3,0 e os vãos entre passes 3,2). O "começo das listas" que
+  parecia nosso era o fim do trabalho do jogo, mal atribuído pelos stamps. **O resto, ~58 ms, é trabalho do próprio
+  jogo.**
+- **A versão sem diagnóstico não é mais rápida** (+1,4 %, ruído). Pode seguir jogando com a de sempre.
+- **À tarde a placa ficou ~10 % mais lenta** por algo de fora do jogo (o Parsec estava aberto): todas as rodadas da
+  tarde deram ~12,2 fps contra ~13,4 de manhã.
+
+**Onde estamos para os 20 fps (50 ms por quadro):** hoje o quadro é ~74 ms, a placa ~66 ms de trabalho e ~8 ms parada
+esperando a thread de envio. A thread deixa a placa parada nos refreshes (~4–5 ms), nas cópias para a memória da placa
+(~2 ms) e nos registros dos heaps (~2 ms): cortar isso vale até ~10 %. Para chegar a 50 ms, o trabalho do próprio jogo na
+placa tem de cair ~25 %. O que pode fazer isso: a tradução dos shaders (7 dos 13 passes pesados usam 2 a 5 vezes mais
+registradores que no console e rodam com uma onda por SIMD), os cortes de imagem (escala 0,4, configurações no mínimo: ~5 ms da placa
+juntos) e a fila de compute (até ~3 ms).
+
+
+## O que mudou em 18/12, de manhã: as imagens a 0,4 e uma espera que não custa nada
+
+- **Imagens a 0,5 e 0,4** em tamanho cheio, mandadas pelo app. A escolha da escala é sua.
+- **A thread de envio espera a placa ~8 ms por quadro** por uma leitura do anel de constantes do jogo, que esvazia a fila
+  da placa a cada ~7 quadros. Medi o teto com um modo que pula essa espera: o fps não muda (13,4–13,6 contra 13,5–13,9).
+  A placa trabalha enquanto a thread espera, então não há o que ganhar ali. Frente fechada.
+- **Próximo:** o trabalho da própria placa, a começar pelo nosso (~10 ms por quadro de ~73).
+
+## O que mudou na noite de 17/12: cortes de imagem rendem pouco agora
+
+Medi, alternados no corte, os cortes que mudam a imagem (você liberou). Média de duas rodadas cada, contra a base de
+13,43 fps:
+
+| Corte | fps | Ganho |
+|---|---|---|
+| Escala de render 0,4 (768x432 em vez de 960x540; agora o ajuste aceita até 0,33) | 13,92 | +3,6 % |
+| Configurações do próprio jogo no mínimo (sombras, LOD, folhagem) | 13,86 | +3,2 % |
+| Sombras distantes sem mesh | 13,74 | +2,3 % |
+| Os três juntos | 13,94 | +3,8 % |
+
+- **Eles não se somam:** todos param em ~13,9 fps. A placa (~64–69 ms de trabalho por quadro) e a nossa thread de envio
+  (~60 ms) estão quase empatadas; quando a placa alivia, ela passa a esperar a thread de novo.
+- **Nenhum entrou no perfil low.** Pelo que se perde de imagem, eu não poria; a escolha é sua.
+- **O próximo ganho grande** precisa aliviar os dois lados juntos, ou fazer um parar de esperar o outro (hoje cada um
+  espera o outro 5–8 ms por quadro).
+
+## O que mudou em 17/12, à tarde: +11 % com outro alocador de memória
+
+- **A thread de envio (o limite desde 16/12) passava 16 % do tempo dela no alocador de memória do Windows**, quase
+  metade disso esperando a vez numa trava que todas as nossas threads disputam. Vi isso num perfil de amostras da CPU no
+  corte.
+- **Troquei o alocador do nosso código pelo mimalloc** (da Microsoft; o VODKA usa o mesmo, com os mesmos ajustes de
+  pouca memória). No corte, alternado com o exe anterior: **13,59 / 13,67 / 13,65 fps contra 12,28 / 12,25 / 12,24
+  (+11,3 %)**. A placa, que ficava 15 ms por quadro parada esperando a nossa thread, agora espera ~5 ms.
+- **Memória:** o processo ocupa ~200 MB a mais, e a RAM livre ficou na mesma faixa de antes.
+- **O limite volta a ser a placa** (~94 % ocupada). O maior pedaço do trabalho dela é o nosso fallback de mesh (10,9 ms
+  de ~55 por quadro); é a próxima frente.
+- **Sem save na rua**, o preset do LMScenova (menos distância de detalhe, menos grama) fica para quando houver um.
+
+## O LMScenova (lido em 17/12): ficar na nossa base
+
+Li o código dele, sem rodar nada. Ele faz o mesmo que nós, por outro caminho: o `larp` (um primo do VIctory) passando
+por Vulkan, porque o `larp` exige recursos que o D3D12 da RX 580 não tem. O mesh vira compute mais desenho, como o
+nosso; as ondas de 32 rodam em ondas de 64; a luz ambiente é substituta. **Não vale mudar para lá:** a base dele é um
+retrato de um projeto que a Take-Two derrubou, sem atualizações; ele trava a placa aos 6–13 min; e mudar jogaria fora o
+nosso trabalho de memória para 16 GB e de medição. O fps que ele anuncia (10–11 na cidade) é da mesma ordem do nosso
+(12,6 no corte da cela), em lugares diferentes.
+**O que vale trazer é o preset gráfico dele:** menos distância de detalhe, menos grama e corte de objetos pequenos.
+Temos os mesmos ajustes, mas só os medimos na cela, um interior, onde eles não mudam nada. Para medir, preciso de um save
+na rua.
+
+## O que mudou em 16/12 (usando o resto da semana, como você deixou)
+
+- **O perfil low agora deixa de fora a neblina com as nuvens e os raios das sondas de tela** (D-058). A captura sai limpa.
+  Medido alternado no corte: **12,37 / 12,55 fps contra 11,62 / 11,77 da base (+6,5 %)**.
+- **Os ~24 ms do "começo das listas" não eram nossos.** Com a neblina e os raios fora eles foram a zero. Os prelúdios
+  (o nosso preparo antes de cada lista) custam só 0,6 ms por quadro, e as comparações de cópias 3,0 ms.
+- **O limite agora é a CPU da nossa thread de envio.** A placa fica ~12 ms por quadro parada esperando por ela, e a
+  thread trabalha ~80 dos ~90 ms. Os maiores pedaços: atualizar as cópias da memória do jogo (24 ms), esperar os
+  registros dos heaps (11,6), proteger os bytes do jogo durante os envios (9,5), as cópias na placa (8,3). **Essa é a
+  próxima frente:** tirar trabalho dessa thread ou dividi-lo entre outras. A CPU tem núcleos sobrando (7 de 12 usados).
+- **Primeiro passo nela (17/12, D-059):** `VICTORY_PORT_JOURNAL=1` no perfil low, que adianta a sincronização dos heaps:
+  a espera cai ~4 ms e o fps sobe 1,3 % (quatro pares alternados, 12,56 contra 12,39 no corte).
+- **Correção portada:** em placas de ondas de 64 como a RX 580, um tipo de shader do vidro numerava errado metade das
+  lanes, e as janelas ficavam com faixas (`vodkardna` #141). O tradutor foi para a versão 6: **a primeira vez que você
+  jogar depois de atualizar, os shaders são traduzidos de novo** (a carga demora mais uma vez). Chegou ao mundo sem
+  erro; as janelas não foram conferidas em captura.
+- **Fontes:** a Take-Two derrubou por DMCA em 15/12 o `larp` e mais oito projetos, pedindo também os forks deles. Os
+  nossos (ViLowka e VIN_DE_10) não estão no aviso e seguem no ar. O argumento é recompilar os binários do console:
+  vale você pensar no risco de manter o VIN_DE_10 público.
+- **LMScenova** (o `larp` na RX 580 por Vulkan, via vkd3d-proton): 9–18 fps, conforme o lugar. Rodar o nosso por
+  cima do vkd3d-proton remendado é um candidato grande. Eu não baixo nem rodo os binários dele (regra fixa, mesmo com a
+  sua permissão). Dá para: você testar o LMScenova na cela e me dizer o fps, ou extrair a pasta `codigo` do zip em
+  `D:\gtavilow-data\lmscenova-src` para eu compilar o vkd3d-proton a partir do código.
+
+A anterior (11/12) está no histórico do git. Números detalhados em MEASUREMENTS (10 a 15/12); decisões em DECISIONS
 (D-043 a D-057). Médias de 4 a 8 minutos depois da carga do mundo, rodadas alternadas (D-048).
+
+## O que mudou em 15/12 (parei no limite semanal: 74 % de 60 %)
+
+Você dispensou as sombras do cabelo, os reflexos e a dispersão. No corte, mesma cena, duas rodadas de cada:
+
+| O que saiu | fps |
+|---|---|
+| nada (base) | 11,60 / 11,60 |
+| sombras do cabelo + neblina e nuvens | 12,00 / 11,88 (+3 %) |
+| os mesmos + os raios das sondas de tela | 12,21 / 12,84 (+5 a +11 %) |
+
+- **A "dispersão" é a neblina volumétrica com as nuvens.** Usei o grupo "fog" do fork `oldwolf` (feito para a RX 580).
+  Sem ela a imagem sai limpa: a vista pela janela fica até mais nítida e o céu mais azul.
+- **Sombras do cabelo fora deixam quadrados escuros** em volta do rabo de cavalo, nas costas, então elas ficam ligadas.
+- **Feito em 16/12 (D-058):** o perfil low agora deixa de fora a neblina com as nuvens e os raios das sondas de tela, que
+  você aprovou. A captura com o cabelo ligado sai limpa: sem quadrados, sem neblina, a luz igual à da base. Ganho
+  esperado: ~+5 a +10 % no corte.
+- **Os reflexos não saem, por dois motivos.** O passe de 3,5 ms que eu chamava de "reflexos" é a resolução das sondas de
+  tela: a luz ambiente depende dele, e sem ele o dia fica preto. E os reflexos de verdade custam ~0 ms aqui.
+- **Os raios das sondas de tela** (luz rebatida do que está na tela) não estavam no seu pedido. O `oldwolf` diz que sem eles
+  "a imagem fica igual", e eles dão a maior parte do ganho acima. Você aprovou em 16/12.
+- **O começo das listas (~24 ms; em 16/12 se viu que eram da neblina, não nossos):** a rodada que mede cada lista sozinha mostrou 60 "prelúdios" por quadro, quase o mesmo
+  número de começos de lista medidos (61,7). O prelúdio é a lista nossa que vai antes de cada lista do jogo, com as
+  transições de estado das texturas e as cópias entre profundidade e cor. Sozinhos eles somam ~10 ms: é o primeiro
+  suspeito. Apareceu também outra conta nossa, as "comparações de cópias" (~10 ms em 24 listas). A hipótese de um custo
+  fixo grande do driver em cada lista perdeu força (a lista mais curta leva 0,07 ms).
+
+## Rumo aos 30 fps: a frente escolhida na noite de 14 para 15/12
+
+Você pediu a frente de maior ganho teórico, de qualquer tamanho, sem tirar a essência do jogo (MEASUREMENTS, 14/15/12):
+- **No corte o limite hoje é a placa:** ela tem trabalho na fila ~97 % do quadro. A CPU não está saturada (7,3 de 12
+  núcleos); o resto é uma cadeia de esperas atrás da placa.
+- **O tempo da placa por quadro (~85 ms):** 62,7 ms são passes do jogo, e **~22 ms (~25 %) não são do jogo**: o nosso
+  trabalho no começo de cada lista, esperas entre envios, a placa parada.
+- **A conta honesta:** 30 fps são 33 ms de placa por quadro, e só os passes do jogo já são 62,7 ms no corte. Mesmo
+  zerando o nosso, chegar a 30 pede cortar metade do trabalho do jogo, ou seja, efeitos inteiros. 20 fps pedem zerar
+  quase todo o nosso e cortar ~20 % do jogo. Dá para ir bem além de 12, mas 30 na RX 580 só com gráficos bem básicos.
+- **A frente escolhida: o tempo da placa fora dos draws e dispatches do jogo (~22 ms).** Medido na madrugada de 15/12
+  (stamps novos): os vãos entre os passes são só 3,7 ms; **o começo de cada lista é 14,4 ms por quadro** (49,6 listas);
+  o resto (~8 ms) é fim de lista, troca de envio e placa parada. Mas o começo das listas inclui as limpezas e cópias do
+  próprio jogo, que o medidor ainda não conta como trabalho (sem compressão nos alvos ele sobe para 20,7 ms: as
+  limpezas perdem o "fast clear"). **Resolvido na mesma madrugada (`seg-ops-k`):** com as cópias, limpezas e resolves do
+  jogo contados como trabalho (1,7 ms), **o nosso preparo no começo das listas é ~24 ms por quadro (~26 % da placa)**:
+  as cópias da memória do título para as cópias na placa e as transições, antes da primeira coisa do jogo em cada uma
+  das ~62 listas. **É o maior alvo sem tocar na imagem.** Próximo passo: separar nesse preparo cópias, transições e o
+  resto. Depois: juntar as cópias num ponto só por envio, ou numa fila de cópia que corra ao lado do trabalho gráfico,
+  e não copiar o que não mudou. Teto: ~24 ms de ~90, ou +35 % de fps no corte, se a placa seguir o limite.
+- **A segunda frente, para "gráficos básicos":** os efeitos do jogo já têm nome e custo: resolução das sondas de
+  tela 3,5 ms (era "reflexos": essencial, 15/12), cadeia de dispersão 3,4, máscaras de sombra do cabelo 1,9, iluminação global 1,4, luzes por raymarch. Um perfil que os
+  barateie ou tire é escolha sua, efeito por efeito, com capturas.
+
+## O release v0.1.0 (publicado em 14/12, 23:57)
+
+https://github.com/LOUMERIM/VIN_DE_10/releases/tag/v0.1.0. Ele saiu quando uma rodada do exe do release passou de 12 fps
+(12,09, com pessoas e carros 0,5 e sem sombras distantes; 11,84 e 11,81 nas outras duas). **Falta anexar o zip:** pelo
+navegador do app não dá. Na página do release: Edit, arraste
+`D:\gtavilow-data\vin_de_10-release\VIN_DE_10-v0.1.0-win64.zip` e clique em Update. Depois apague o aviso "O zip ... entra
+neste release em seguida". O exe do zip foi compilado sem os caminhos do seu usuário.
 
 ## O que mudou em 14/12
 
@@ -104,8 +424,11 @@ de 11–12 fps está no trabalho da placa. A aposta grande que sobra é o 3 (dia
 ## Decisões para o usuário
 
 1. Pôr a densidade 0,5 (ou outro valor, de 0 a 1,5) no perfil low?
-2. Qual frente depois do release do VIN_DE_10: a fila de compute (3, a aposta grande) ou o otimizador de shaders do
-   VODKA (5)?
+2. A frente escolhida em 15/12 é o tempo da placa que não é do jogo (acima). Seguir nela? A fila de compute (3) e o
+   otimizador de shaders do VODKA (5) ficam depois.
+6. Anexar o zip ao release v0.1.0 (acima).
+7. ~~Quais efeitos perder?~~ Respondido em 15/12: sombras do cabelo, reflexos e dispersão (acima, o que deu).
+8. ~~Desligar os raios das sondas de tela?~~ Sim (16/12, D-058): estão fora do perfil low.
 3. Jogar com o jogo sozinho na tela (o estado rápido): vale um aviso no `play.ps1`?
 4. O VIN_DE_10 recebe o código novo a cada etapa validada, ou só em marcos? (Em 14/12 você pediu um release.)
 5. Pôr o `VICTORY_SKIP_SHADOW_MESH=1` (sombras distantes do cenário fora) no perfil low?

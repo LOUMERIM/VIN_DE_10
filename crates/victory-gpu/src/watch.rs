@@ -557,9 +557,36 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
     let began = std::time::Instant::now();
     let got = f();
+    let ns = began.elapsed().as_nanos() as u64;
     WAITS[what][0].fetch_add(1, Relaxed);
-    WAITS[what][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    WAITS[what][1].fetch_add(ns, Relaxed);
+    if what == 3 {
+        waited_by(ns);
+    }
     got
+}
+
+/// Diagnostics, since the last line: the waits for the guards by the thread
+/// that waited (its name without the number at its end; the title's threads
+/// have none of ours): waits and nanoseconds. Whether the submitting thread
+/// and the threads working for it are the ones held up.
+#[cfg(feature = "diagnostics")]
+static WAITED_BY: Mutex<Option<std::collections::HashMap<String, [u64; 2]>>> = Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn waited_by(ns: u64) {
+    thread_local! {
+        static NAME: String = match std::thread::current().name() {
+            Some(n) if n.starts_with("victory-") => n.trim_end_matches(|c: char| c.is_ascii_digit()).to_string(),
+            Some(_) | None => "the title's".to_string(),
+        };
+    }
+    NAME.with(|name| {
+        let mut by = WAITED_BY.lock().unwrap_or_else(|e| e.into_inner());
+        let e = by.get_or_insert_with(Default::default).entry(name.clone()).or_default();
+        e[0] += 1;
+        e[1] += ns;
+    });
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -574,7 +601,36 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         let [n, ns] = [0, 1].map(|i| WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
         format!("{:.0} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
     };
-    format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
+    let mut by: Vec<(String, [u64; 2])> =
+        WAITED_BY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+    by.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e[1]));
+    let by: Vec<String> = by
+        .iter()
+        .map(|(name, e)| format!("{name} {:.0} {:.2} ms", e[0] as f64 / frames, e[1] as f64 / 1e6 / frames))
+        .collect();
+    let mut held: Vec<(u32, [u64; 3])> = HELD.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+    held.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e[1]));
+    let held: Vec<String> = held
+        .iter()
+        .take(8)
+        .map(|(line, e)| {
+            format!(
+                "watch.rs:{line} {:.0}x {:.2} ms (the longest {:.2})",
+                e[0] as f64 / frames,
+                e[1] as f64 / 1e6 / frames,
+                e[2] as f64 / 1e6
+            )
+        })
+        .collect();
+    format!(
+        "ranges held {}, journal read {}, journal noted in {}, guards {} (by who waited: {}; held alone, by where taken: {})",
+        of(0),
+        of(1),
+        of(2),
+        of(3),
+        by.join(", "),
+        held.join(", ")
+    )
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -682,10 +738,74 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
     out.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
+/// Bumped when title memory is allocated, freed, unmapped or mapped anew:
+/// what the kernel refused to answer about may be answered after.
+static LAYOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Kernel askings refused (page ranges), with the layout ([`LAYOUT`], and
+/// [`CHANGES`]) they were refused under.
+static REFUSED: Mutex<((u64, u64), BTreeSet<(usize, usize)>)> = Mutex::new(((u64::MAX, u64::MAX), BTreeSet::new()));
+
+/// Diagnostics, since the last frame line: askings answered as refused
+/// from [`REFUSED`], without the kernel.
+#[cfg(feature = "diagnostics")]
+static REFUSALS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a kernel asking refused is answered as refused again, without
+/// the kernel, until title memory is allocated, freed or mapped anew
+/// (`VICTORY_KEEP_REFUSALS=0`: asked every time, as before). The same
+/// ranges are refused frame after frame: ~200 askings a frame, 1.1 ms of
+/// the submitting thread (runs cmp-k, asks-k), one of 5.2 MB nine times.
+/// The kernel refuses a range that is not write-watched memory of one
+/// reservation, which only those changes change.
+fn keep_refusals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_REFUSALS").is_none_or(|v| v != "0"))
+}
+
+fn layout_now() -> (u64, u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    (LAYOUT.load(SeqCst), CHANGES.load(SeqCst))
+}
+
+/// Whether `[first, last)` was refused under the layout there is now.
+fn refused_before(first: usize, last: usize, now: (u64, u64)) -> bool {
+    if !keep_refusals() {
+        return false;
+    }
+    let mut kept = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.0 != now {
+        kept.0 = now;
+        kept.1.clear();
+        return false;
+    }
+    kept.1.contains(&(first, last))
+}
+
+/// `[first, last)` was refused, asked under layout `under`: kept if that is
+/// still the layout, and no mapping change was under way.
+fn refused_now(first: usize, last: usize, under: (u64, u64)) {
+    if !keep_refusals() || under.1 % 2 == 1 || layout_now() != under {
+        return;
+    }
+    let mut kept = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.0 != under {
+        kept.0 = under;
+        kept.1.clear();
+    }
+    kept.1.insert((first, last));
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    let under = layout_now();
+    if refused_before(first, last, under) {
+        #[cfg(feature = "diagnostics")]
+        REFUSALS_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -717,8 +837,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             if failed {
                 tally(13, spent);
             }
+            note_range(first, last, failed, spent, if failed { 0 } else { count });
         }
         if failed {
+            refused_now(first, last, under);
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             return None;
@@ -2095,6 +2217,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    LAYOUT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2176,6 +2299,57 @@ fn tally(what: usize, n: u64) {
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Diagnostics, since the last frame line: the kernel askings by the range
+/// asked (pages of [`PAGE`]): askings, of them refused, nanoseconds, kernel
+/// pages found written. Which ranges the scans of the write watch go to.
+#[cfg(feature = "diagnostics")]
+static RANGES: Mutex<Option<std::collections::HashMap<(usize, usize), [u64; 4]>>> = Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn note_range(first: usize, last: usize, failed: bool, ns: u64, found: usize) {
+    let mut r = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = r.get_or_insert_with(Default::default).entry((first, last)).or_default();
+    e[0] += 1;
+    e[1] += u64::from(failed);
+    e[2] += ns;
+    e[3] += found as u64;
+}
+
+/// The frame line of [`RANGES`]: the ranges whose askings took longest, per
+/// frame, with their size.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ranges_line(frames: f64) {
+    let Some(all) = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let total: u64 = all.values().map(|e| e[2]).sum();
+    let mut top: Vec<_> = all.into_iter().collect();
+    top.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e[2]));
+    let text: Vec<String> = top
+        .iter()
+        .take(10)
+        .map(|((first, last), e)| {
+            format!(
+                "{:#x} {:.1} MB {:.1}x ({:.1} refused) {:.2} ms {:.0} pages written",
+                first * PAGE,
+                ((last - first) * PAGE) as f64 / 1048576.0,
+                e[0] as f64 / frames,
+                e[1] as f64 / frames,
+                e[2] as f64 / 1e6 / frames,
+                e[3] as f64 / frames
+            )
+        })
+        .collect();
+    tracing::info!(
+        "kernel askings per frame by the range asked: {} ranges, {:.2} ms in all, {:.1} answered as refused without the kernel \
+         (VICTORY_KEEP_REFUSALS); the longest: {}",
+        top.len(),
+        total as f64 / 1e6 / frames,
+        REFUSALS_KEPT.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames,
+        text.join("; ")
+    );
+}
+
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn asks() -> [u64; 14] {
@@ -2183,7 +2357,8 @@ pub(crate) fn asks() -> [u64; 14] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> GuardsHeld {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2474,12 +2649,58 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 });
 
 /// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_write() {
-        return g;
+#[track_caller]
+fn guards() -> GuardsHeld {
+    #[cfg(feature = "diagnostics")]
+    let at = std::panic::Location::caller();
+    let g = match GUARDS.try_write() {
+        Ok(g) => g,
+        Err(_) => waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner())),
+    };
+    GuardsHeld {
+        g,
+        #[cfg(feature = "diagnostics")]
+        since: (std::time::Instant::now(), at),
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
 }
+
+/// [`GUARDS`] held alone; in diagnostics, how long is counted by where it
+/// was taken ([`HELD`]): who keeps the others waiting.
+struct GuardsHeld {
+    g: std::sync::RwLockWriteGuard<'static, Guards>,
+    #[cfg(feature = "diagnostics")]
+    since: (std::time::Instant, &'static std::panic::Location<'static>),
+}
+
+impl std::ops::Deref for GuardsHeld {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for GuardsHeld {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.g
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for GuardsHeld {
+    fn drop(&mut self) {
+        let ns = self.since.0.elapsed().as_nanos() as u64;
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let e = held.get_or_insert_with(Default::default).entry(self.since.1.line()).or_default();
+        e[0] += 1;
+        e[1] += ns;
+        e[2] = e[2].max(ns);
+    }
+}
+
+/// Diagnostics, since the last line: [`GUARDS`] held alone, by the line of
+/// this file that took it: takings, nanoseconds in all, the longest.
+#[cfg(feature = "diagnostics")]
+static HELD: Mutex<Option<std::collections::HashMap<u32, [u64; 3]>>> = Mutex::new(None);
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
 /// its claim ([`Claims`]).
@@ -3639,6 +3860,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    LAYOUT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3649,6 +3871,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    LAYOUT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3674,6 +3897,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    LAYOUT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -3758,6 +3982,7 @@ fn forget_views(first: usize, last: usize) {
 /// covered.)
 #[cfg(test)]
 pub(crate) fn title_memory_made_anew(at: usize, len: usize) {
+    LAYOUT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len == 0 || first >= last {
         return;
@@ -3792,7 +4017,7 @@ pub(crate) fn title_memory_made_anew(at: usize, len: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+fn title_memory_changed(at: usize, len: usize) -> GuardsHeld {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);

@@ -29,36 +29,43 @@ Cada release traz um zip com o `victory.exe` compilado e os scripts, no layout q
    `powershell -ExecutionPolicy Bypass -File scripts\play.ps1 -Exe "<pasta da sua cópia>\game_scarlett_master.exe" -Profile low`
 4. A primeira vez demora: os shaders são traduzidos e guardados em `%LOCALAPPDATA%\victory\cache` (alguns GB no C:).
 
-Opções que trocam imagem por fps (passe com `-More @{ NOME = 'valor' }` no `play.ps1`):
-- `VICTORY_RENDER_SCALE = '0.5'`: metade da resolução interna (~+15 %).
+O perfil low já desenha o mundo a 0,4 da tela (768x432 internos numa tela 1920x1080), escalado pelo upscaler do próprio
+jogo. Opções com `-More @{ NOME = 'valor' }` no `play.ps1`:
+- `VICTORY_RENDER_SCALE = '0.5'`: imagem mais nítida, ~6 % a menos de fps.
 - `VICTORY_CROWD = '0.5'` e `VICTORY_TRAFFIC = '0.5'`: metade das pessoas e dos carros (+4 %).
 - `VICTORY_SKIP_SHADOW_MESH = '1'`: sem as sombras distantes do cenário (+1 a +4 %).
 
-## Onde estamos (14/12/2026)
+## Onde estamos (20/12/2026)
 
-Média de fps no mundo, de 4 a 8 minutos depois da carga, sempre em rodadas alternadas no mesmo período:
+Média de fps no mundo, de 6 a 11 minutos depois da carga, sempre em rodadas alternadas no mesmo período:
 
 | Configuração | fps no mundo |
 |---|---|
-| **Base** (perfil low, 1920x1080) | **~10,1** |
-| **Corte** (960x540 internos, `VICTORY_RENDER_SCALE=0.5`) | **~11,6** |
+| **Perfil low** (escala 0,4, o padrão do v0.2.0) | **~14,2** |
+| Perfil low com `VICTORY_RENDER_SCALE=0.5` | ~13,4–14,0 |
+| Tudo no mínimo, escala 0,33 e os dois passes mais pesados desligados (só para medir o teto) | 14,9 |
 
 O caminho até aqui:
 
-| Data | O que mudou | fps no mundo |
+| Data | O que mudou | Ganho medido |
 |---|---|---|
-| 29/11 | o jogo chega ao mundo na RX 580 (a cena 3D ainda preta) | ~3 |
-| 05/12 | dispatches de mesh indireto com assinaturas simples (+65 %) | ~3 → ~5 |
-| 05/12 | cópias de todos os buffers do título na VRAM (+20 %); chamadas de mesh seguradas em grupos (+45 %) | ~5 → ~7 |
-| 11/12 | o produto "legacy" do console como produto comum (o usuário escolheu) | ~7 → ~10 |
+| 29/11 | o jogo chega ao mundo na RX 580 (a cena 3D ainda preta) | ~3 fps |
+| 05/12 | dispatches de mesh indireto com assinaturas simples | +65 % |
+| 05/12 | cópias de todos os buffers do título na VRAM; chamadas de mesh seguradas em grupos | +20 %, +45 % |
+| 11/12 | o produto "legacy" do console como produto comum (o usuário escolheu) | ~7 → ~10 fps |
+| 14/12 | **v0.1.0**: escala 0,5 opcional | ~11,6 fps |
+| 17/12 | o journal do renderer port 6 no perfil low; o mimalloc como alocador do Rust | +1,3 %, +11 % |
+| 18/12 | os grupos de mesh seguram as trocas de stencil, topologia e índice; seno e cosseno sem checagens de borda | a thread de envio mais leve |
+| 19–20/12 | a comparação das cópias só onde o heap grande mudou, o fill do anel de constantes sem esvaziar a placa, os allocators das listas fora da thread de envio | +2,4 % |
+| 20/12 | os programas de mesh grandes nas rodadas seguradas | a placa −2 ms por quadro |
+| 20/12 | **v0.2.0**: escala 0,4 no perfil low | +6 % (~14,2 fps) |
 
-- **A placa** está 86–93 % ocupada. A maior parte é compute: o fallback de mesh e uns 20 programas pesados do jogo.
-- **A thread que envia o trabalho à placa** é o outro limite: no corte, ela trabalha ~68 ms de um quadro de ~87, e a
-  placa fica parada ~10–14 ms por quadro esperando por ela. O custo está espalhado por muitos mecanismos; nenhum item
-  sozinho é grande.
-- **Um quarto dos pixels dá só +13 %:** os dois limites estão perto um do outro.
-- **Memória:** o jogo reserva ~18,4 GB num PC de 16 GB. Sobram ~1,5–2 GB de RAM livre, e a memória compartilhada com a
-  placa fica em ~4 GB.
+- **A placa é o muro.** De dia ela fica 88–92 % ocupada, e mesmo com tudo no mínimo trabalha ~53 ms por quadro. Cortes de
+  CPU (medidos: menos proteções de página, prioridade das threads de lista) diminuem as esperas, mas não sobem o fps.
+- **A maior parte da placa é do jogo:** o fallback de mesh por compute e uns 20 programas pesados. O nosso trabalho na
+  placa soma ~4,8 ms por quadro.
+- **Para 20 fps** a placa precisa cair ~25 % e a thread que envia o trabalho ~30 %.
+- **Memória:** o jogo reserva ~18,4 GB num PC de 16 GB. Use um pagefile grande no SSD.
 - **Jogue com o jogo sozinho na tela.** Com outra janela por cima, o Windows compõe a tela, e cada quadro perde ~14 ms
   (−9 % de fps).
 
@@ -79,29 +86,39 @@ As decisões estão em [DECISIONS.md](docs/gtavilow/DECISIONS.md) e as medidas e
 - **O produto "legacy" do console** (0 × ∞ = 0) como produto comum, por escolha do usuário (D-049): base de ~7 para ~10
   fps.
 - **Threads de tradução de listas** em metade das CPUs lógicas (D-052, +2,8 % no corte).
+- **Perfil low sem as nuvens e a neblina volumétrica e sem os raios das sondas de tela** (D-058).
+- **O mimalloc como alocador** (D-060, +11 %) e o journal do renderer port 6 (D-059, +1,3 %).
+- **Grupos de mesh que seguram as trocas de estado** (D-061) e o seno e o cosseno sem checagens de borda (D-063).
+- **Menos trabalho na thread de envio** (D-064, D-065, D-066, D-068): a comparação das cópias só onde o heap mudou, o
+  fill do anel de constantes sem esvaziar a placa, os allocators resetados ao lado, o lock das guardas dividido, a fila
+  de texturas em pedaços (+2,4 % no conjunto).
+- **Um objeto de mesh que sumia a cada quadro** volta a aparecer (D-067), e os programas de mesh grandes rodam nas
+  rodadas seguradas com uma fatia maior (D-069, a placa −2 ms por quadro).
+- **Escala 0,4 no perfil low** (D-071, +6 %).
 
-## Testado em 14/12
+## Testado e deixado desligado (14–20/12)
 
-- **Mesh como vertex shader** (do fork para RX 580 do Old Wolf, bymsec/victory-rx580 `84b3f22a8`, +20 % lá, no esquema
-  do patch meshemu). Um programa de mesh cujas threads nunca se encontram vira também o vertex shader do seu draw, e o
-  compute do fallback passa a escrever só os triângulos. 9.124 de 9.282 programas se qualificam e a imagem sai certa,
-  mas aqui **não ganha fps** (11,39 ligado contra 11,54 desligado): o nosso fallback já junta os computes, e a conta dos
-  vértices não é o que pesa. Fica desligado (`VICTORY_MESH_VS=1` liga, para quem quiser medir na sua placa).
-- **Teste de profundidade antes do pixel shader**, como o console pede (do larp, via VODKA): 3.023 programas de pixel.
-  Neutro na RX 580; fica ligado.
+- **Mesh como vertex shader** (do fork para RX 580 do Old Wolf, bymsec/victory-rx580 `84b3f22a8`): a imagem sai certa,
+  mas aqui não ganha fps (11,39 contra 11,54). `VICTORY_MESH_VS=1` liga, para quem quiser medir na sua placa.
+- **Teste de profundidade antes do pixel shader**, como o console pede (do larp, via VODKA): neutro na RX 580; fica ligado.
 - **Sombras distantes do sol sem os draws de mesh** (do nomesh patch do darner, via VODKA): +1 a +4 %, opcional (acima).
+- **O otimizador de shaders do VODKA:** contra a nossa tradução ele dá +0,6 % de instruções no total.
+- **Grupos de mesh maiores, duas memórias compartilhadas alternadas (`VICTORY_MESH_FLIP`), blocos quentes das guardas
+  (`VICTORY_GUARD_HOT`), prioridade menor nas threads de lista (`VICTORY_THIN_PRIORITY`):** neutros ou piores aqui.
 
 ## Próximos passos
 
 | O que | Ganho esperado | Custo |
 |---|---|---|
-| Densidade de pessoas e carros e sombras distantes no perfil low (prontos, opcionais hoje) | +5–8 % juntos | nenhum (menos gente na rua, sem sombras distantes) |
-| Fila de compute (async compute): a GCN tem 4 ACEs paradas | incerto, talvez +5–15 % na placa | alto |
-| O otimizador de shaders do VODKA (mesma origem que o nosso) | +2,4 % lá | médio |
+| As sombras das lâmpadas rodam com 1 onda por SIMD (240–256 registradores): baixar os registradores na tradução | incerto, na placa | alto |
+| A placa parada atrás da thread de envio depois de cada leitura de memória do jogo (9–12 ms por quadro de espera) | alguns ms de placa | médio |
+| Mais orçamento de placa para texturas (~1,1 GB sem uso) | imagem, não fps | baixo |
+| Fila de compute (async compute): a GCN tem 4 ACEs paradas | incerto | alto |
 
 **O que já foi medido e não rende** (para ninguém refazer): build com LTO e AVX2, tearing, `Present` numa thread própria,
 floats subnormais zerados, envio de submissões por partes, os renderer ports 2 e RT, menos barreiras do título,
-registradores contados no RGA, `VICTORY_SHADER_OPT=127`, mesh como vertex shader, teste de profundidade antes do shader.
+registradores contados no RGA, `VICTORY_SHADER_OPT=127`, mesh como vertex shader, teste de profundidade antes do shader,
+grupos de mesh maiores, o write watch sem o reset do kernel, menos proteções de página, prioridade das threads de lista.
 
 ## Como compilar
 
@@ -142,8 +159,8 @@ Projeto de fãs, sem ligação com a Rockstar Games, a Take-Two Interactive ou a
 VIN_DE_10 is a fork of VIctory, the compatibility layer that runs the Xbox Series title on Windows.
 - **Target:** an RX 580 8 GB (Polaris, no mesh shaders), a Ryzen 5 4500 and 16 GB of RAM on Windows 10.
 - **Goals:** 20 fps in the open world on the low profile, then 30.
-- **Today:** ~10 fps at 1080p and ~11.6 fps at a 0.5 render scale. The GPU (mostly the compute mesh fallback) and the
-  submitting thread limit about equally.
+- **Today (v0.2.0):** ~14.2 fps on the low profile, which now draws the world at a 0.4 render scale (~13.4–14.0 at 0.5).
+  The GPU is the wall: 88–92 % busy, ~53 ms of work a frame even with everything at minimum.
 - **Releases:** a zip with `victory.exe` and the scripts. Add the Agility SDK 1.618.5 (`D3D12Core.dll` and
   `d3d12SDKLayers.dll` from the `Microsoft.Direct3D.D3D12` 1.618.5 NuGet package) under `.local\agility\1.618.5\`, then run
   `scripts\play.ps1 -Exe <your copy's game_scarlett_master.exe> -Profile low`.

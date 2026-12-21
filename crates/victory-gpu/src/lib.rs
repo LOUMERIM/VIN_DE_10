@@ -125,6 +125,42 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// The process's Rust allocator: mimalloc, whose per-thread heaps keep our
+/// threads from queueing on the system heap's lock. Before it (the system's
+/// `HeapAlloc`), the CPU profile `prof-low-k` (17/12, the cut) had the
+/// submitting thread 16 % of its time in the heap, 9.2 % of it waiting for
+/// the heap's lock (`take_steps`, `Held::range`), the list threads 8.2 %
+/// waiting there, and the heaps' sync, aside and relay threads 4-7 %. As in
+/// VODKA v0.4.0 (`apps/larp/src/main.rs`). Only Rust's allocations go through
+/// it: the title's, D3D12's and the driver's keep the system heaps, so the
+/// memory watch's heap summary no longer sees ours (`copystat`'s count does).
+/// Diagnostics builds count every block around it (`copystat::Counting`).
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// mimalloc's options as VODKA sets them (DarlingLucia `03ad2d8`, a low-spec
+/// preset): freed pages purged after 200 ms instead of 1000, page memory
+/// committed on demand, for a lower commit charge. Ids of `mi_option_e` in
+/// the mimalloc v3 that `libmimalloc-sys` 0.1.49 builds (checked against its
+/// `c_src/mimalloc/v3/include/mimalloc.h`): `mi_option_purge_delay` = 15,
+/// `mi_option_page_commit_on_demand` = 40; check again when it changes.
+/// Defaults only: `MIMALLOC_PURGE_DELAY` and `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
+/// in the environment still win.
+pub fn tune_allocator() {
+    const PURGE_DELAY: i32 = 15;
+    const PAGE_COMMIT_ON_DEMAND: i32 = 40;
+    unsafe extern "C" {
+        // Exported by the library the `mimalloc` crate links.
+        fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    }
+    // SAFETY: valid option ids of the linked mimalloc (above).
+    unsafe {
+        mi_option_set_default(PURGE_DELAY, 200);
+        mi_option_set_default(PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {

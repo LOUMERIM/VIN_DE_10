@@ -57,7 +57,8 @@ RWByteAddressBuffer commands : register(u2);
 // The list's budget words when `noting` (`HostList::budget`): the largest
 // group count asked for at 4, the groups asked at 8, the records that ran
 // empty (past the output's room) at 12, as the argument clamp notes them
-// for mesh dispatches on the host.
+// for mesh dispatches on the host; at 20 the program of a held call that
+// ran empty (`noting` from 2 on names it).
 RWByteAddressBuffer notes : register(u3);
 uint2 at(uint2 base, uint offset) {
     uint lo = base.x + offset;
@@ -102,6 +103,10 @@ void main() {
         notes.InterlockedAdd(8, asked, was);
         if (refused > 0) {
             notes.InterlockedAdd(12, refused, was);
+            // A held call's program (`too_big`): from 2 on.
+            if (noting > 1) {
+                notes.InterlockedMax(20, noting, was);
+            }
         }
     }
 }
@@ -328,7 +333,9 @@ pub(crate) fn plan(
 /// UNORDERED_ACCESS; the commands go to `commands`, in UNORDERED_ACCESS
 /// too; what it asked for is noted in the list's budget words at `notes`
 /// (`HostList::budget`), if given. Replaces the list's compute root
-/// signature and pipeline.
+/// signature and pipeline. `program`: a held call's [`tag`] (0: none), told
+/// back if its groups do not fit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,
     c: &Convert,
@@ -337,9 +344,10 @@ pub(crate) fn record(
     count: Option<u64>,
     commands: u64,
     notes: Option<u64>,
+    program: u32,
 ) {
     let mut plan = *plan;
-    plan[15] = u32::from(notes.is_some());
+    plan[15] = if notes.is_some() { program.max(1) } else { 0 };
     // SAFETY: an open list; our root signature and pipeline, and buffers
     // the caller's list keeps alive.
     unsafe {
@@ -393,6 +401,106 @@ pub(crate) fn run() -> Option<(u64, usize)> {
         tracing::info!(on, slice, calls, "mesh dispatches run as compute held in runs (VICTORY_MESH_RUN)");
         on.then_some((slice, calls))
     })
+}
+
+/// The title's mesh pipelines held in runs, by a number of their own (from 2,
+/// for the conversion pass to tell back: [`record`]'s `program`), and those
+/// whose groups did not fit a run's slice once: their later calls run alone,
+/// with all of [`BYTES`] (`VICTORY_MESH_BIG=0`: never). An indirect call's
+/// groups are known only on the card, and one record a frame asked for up to
+/// ~520 groups of 44.5 KiB where a slice of 4 MiB holds 94: it ran empty, an
+/// object left out of the picture (2026-12-19). Its first call still does.
+struct Programs {
+    tags: std::collections::HashMap<usize, u32>,
+    pipelines: Vec<usize>,
+    big: std::collections::HashSet<usize>,
+}
+
+static PROGRAMS: std::sync::Mutex<Option<Programs>> = std::sync::Mutex::new(None);
+/// The slice every call of a run with a big program's call in it gets
+/// (`VICTORY_MESH_BIG_SLICE_KB`, 32,768 by default: 736 groups of the
+/// largest program's 44.5 KiB, where one record asked for up to 465; `0`:
+/// those calls run alone, as on 2026-12-20 morning, each with its three
+/// waits for the card: 77 calls a frame, 4.0 ms of the card, run
+/// segflip0-k). Such a run holds at most [`BIG_RUN_BYTES`] of output.
+pub(crate) fn big_slice() -> Option<u64> {
+    static SLICE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SLICE.get_or_init(|| {
+        let kb = std::env::var("VICTORY_MESH_BIG_SLICE_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(32 << 10);
+        tracing::info!(kb, "big mesh programs' calls held in runs with a larger slice (VICTORY_MESH_BIG_SLICE_KB; 0: alone)");
+        (kb > 0).then(|| (kb << 10).next_multiple_of(256))
+    })
+}
+
+/// The most output a run with a big program's call in it holds: the
+/// shared buffer already grows to 256 MiB for the largest runs.
+pub(crate) const BIG_RUN_BYTES: u64 = 192 << 20;
+
+/// Whether [`Programs::big`] has any: most calls look no further.
+static ANY_BIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn big_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_BIG").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether held mesh runs take turns between two sets of the shared memory
+/// (`VICTORY_MESH_FLIP=1`; off by default), and a run's buffers go back to
+/// being written in the next run's first barrier instead of one of their
+/// own (`crate::draw` `record_mesh_run`). Each run waited for the card three
+/// times: after its conversions, after its compute, and after its draws
+/// before the buffers could be written again. That last wait fell on the
+/// next draw (~25 us, 105 runs a frame; item 8 of the 2026-12-19
+/// diagnosis); with two sets the buffers the last run's draws read are moved
+/// in a barrier the next run makes anyway. Not with enhanced barriers, which
+/// move buffers without waiting for unrelated work.
+pub(crate) fn flip_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MESH_FLIP").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "held mesh runs take turns between two sets of memory (VICTORY_MESH_FLIP)");
+        on
+    })
+}
+
+fn programs<T>(f: impl FnOnce(&mut Programs) -> T) -> T {
+    let mut p = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+    f(p.get_or_insert_with(|| Programs { tags: Default::default(), pipelines: Vec::new(), big: Default::default() }))
+}
+
+/// `pipeline`'s number for [`record`] (0 with `VICTORY_MESH_BIG=0`).
+pub(crate) fn tag(pipeline: usize) -> u32 {
+    if !big_on() {
+        return 0;
+    }
+    programs(|p| {
+        let next = p.pipelines.len() as u32 + 2;
+        *p.tags.entry(pipeline).or_insert_with(|| {
+            p.pipelines.push(pipeline);
+            next
+        })
+    })
+}
+
+/// The program numbered `tag` had a held call whose groups did not fit (0:
+/// none).
+pub(crate) fn too_big(tag: u32) {
+    let Some(at) = tag.checked_sub(2) else {
+        return;
+    };
+    programs(|p| {
+        if let Some(&pipeline) = p.pipelines.get(at as usize)
+            && p.big.insert(pipeline)
+        {
+            ANY_BIG.store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(pipeline = format_args!("{pipeline:#x}"), "a mesh program's groups did not fit a held run's slice: its calls run alone from now on");
+        }
+    });
+}
+
+/// Whether `pipeline`'s calls run alone ([`too_big`]).
+pub(crate) fn is_big(pipeline: usize) -> bool {
+    ANY_BIG.load(std::sync::atomic::Ordering::Relaxed) && programs(|p| p.big.contains(&pipeline))
 }
 
 /// Bytes of a run's commands per call: the pass's compute command at 0
@@ -487,7 +595,7 @@ static CALLS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::At
 /// Since the last line: runs recorded, calls held in them; calls run alone
 /// because their program stores to buffers, because their groups did not
 /// fit a slice, because their dispatch had more than one record.
-static RUNS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static RUNS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Since the last line: what ended runs, by the line that ended them.
 static ENDS: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64)>> = std::sync::Mutex::new(Vec::new());
@@ -502,8 +610,28 @@ pub(crate) fn note_end(at: &'static std::panic::Location<'static>) {
     }
 }
 
+/// The output of the calls held in runs, since the last frame line: the
+/// largest bytes of one group of their programs, the largest a direct call
+/// asked for (its groups), and the calls whose program's groups take more
+/// than 16 KiB each.
+static OUTPUT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A call held in a run: its program's bytes per group, and its groups if
+/// they are known here (a direct call).
+pub(crate) fn note_output(per_group: u64, groups: Option<u32>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    OUTPUT[0].fetch_max(per_group, Relaxed);
+    if let Some(x) = groups {
+        OUTPUT[1].fetch_max(per_group * u64::from(x), Relaxed);
+    }
+    if per_group > 16 << 10 {
+        OUTPUT[2].fetch_add(1, Relaxed);
+    }
+}
+
 /// What the runs did ([`RUNS`]): `what` 0 a run recorded of `n` calls, 2
-/// one alone for its stores, 3 for its groups, 4 for its records.
+/// one alone for its stores, 3 for its groups, 4 for its records, 5 a big
+/// program's call held with the larger slice ([`big_slice`]).
 pub(crate) fn note_run(what: usize, n: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     if what == 0 {
@@ -548,15 +676,16 @@ pub(crate) fn line(frames: f64) {
         per(counted),
         per(records)
     );
-    let [runs, held, stores, groups, many] = RUNS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [runs, held, stores, groups, many, big] = RUNS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
     if runs + stores + groups + many > 0 {
         tracing::info!(
-            "mesh runs per frame (VICTORY_MESH_RUN): {:.0} runs of {:.1} calls; alone {:.0} for their stores, {:.0} for groups past a slice, {:.0} of more records",
+            "mesh runs per frame (VICTORY_MESH_RUN): {:.0} runs of {:.1} calls; alone {:.0} for their stores, {:.0} for groups past a slice, {:.0} of more records; {:.0} calls of big programs held with the larger slice (VICTORY_MESH_BIG_SLICE_KB)",
             per(runs),
             held as f64 / runs.max(1) as f64,
             per(stores),
             per(groups),
-            per(many)
+            per(many),
+            per(big)
         );
         let mut ends = std::mem::take(&mut *ENDS.lock().unwrap_or_else(|e| e.into_inner()));
         ends.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
@@ -566,6 +695,15 @@ pub(crate) fn line(frames: f64) {
             .map(|(at, n)| format!("{}:{} {:.0}", at.file().rsplit(['/', '\\']).next().unwrap_or(""), at.line(), per(*n)))
             .collect();
         tracing::info!("mesh runs ended per frame, by the line that ended them: {}", top.join(", "));
+        let [per_group, direct, big] = OUTPUT.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(
+            "mesh runs' output: the largest group's {per_group} bytes (a slice of {} KiB holds {} such groups), the largest direct call's \
+             {:.1} KiB, {:.1} calls a frame of programs whose groups take more than 16 KiB",
+            run().map_or(0, |(slice, _)| slice >> 10),
+            run().map_or(0, |(slice, _)| slice.saturating_sub(1024) / per_group.max(1)),
+            direct as f64 / 1024.0,
+            per(big)
+        );
     }
 }
 

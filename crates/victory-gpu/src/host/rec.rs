@@ -59,6 +59,9 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
+        // (`VICTORY_RT_STAMPS=3`: counted against the list's prologue.)
+        #[cfg(feature = "diagnostics")]
+        crate::host::rtstamps::barriers_recorded(&self.list, barriers.len());
         if !on() {
             // (What was held while it was on goes first.)
             if self.any.load(Relaxed) {

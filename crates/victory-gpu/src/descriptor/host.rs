@@ -966,6 +966,18 @@ const TABLED_READ: u32 = 1 << 31;
 pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Slots of the queue of textures picked by index that
+/// [`HostHeap::texture_slots_due`] looks through under one taking of its
+/// lock (`VICTORY_TEXTURE_SCAN=<n>`; 0: all of them at once, as before).
+fn texture_scan() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| match std::env::var("VICTORY_TEXTURE_SCAN").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => 1024,
+    })
+}
+
 /// Whether slots draws read through tables leave the queue of textures
 /// picked by index; `VICTORY_TABLED_TEXTURES=1` keeps them in it as
 /// before.
@@ -1119,12 +1131,38 @@ impl TextureQueue {
     }
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
+    #[cfg(test)]
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
             due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
         }
         due
+    }
+
+    /// Up to `most` slots from slot `from` on: those due at `frame` added to
+    /// `due` (if `with_due`), and all of them counted into `census` as
+    /// [`TextureQueue::census`] counts (but its first count). Returns the
+    /// slot to go on from, or `None` past the last one.
+    fn scan(&self, from: u32, most: usize, frame: u64, with_due: bool, due: &mut Due, census: &mut [u64; 5]) -> Option<u32> {
+        let mut last = None;
+        let mut seen = 0;
+        for (&index, w) in self.slots.range(from..).take(most) {
+            (last, seen) = (Some(index), seen + 1);
+            if w.mapped > 0 {
+                census[3] += 1;
+            } else if w.looks > 0 {
+                census[2] += 1;
+            }
+            if w.due <= frame {
+                census[1] += 1;
+                census[4] = census[4].max(frame.saturating_sub(w.written));
+                if with_due {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                }
+            }
+        }
+        if seen < most { None } else { last.and_then(|l| l.checked_add(1)) }
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
@@ -1248,6 +1286,7 @@ impl TextureQueue {
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
+    #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 5] {
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
         for w in self.slots.values() {
@@ -1945,11 +1984,27 @@ impl HostHeap {
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
+    ///
+    /// The queue is looked through some slots at a time, its lock let go in
+    /// between ([`texture_scan`]): the whole of it under the lock, twice
+    /// (~30,000 slots in the world), held the lock for milliseconds while
+    /// every texture view the heaps' records made waited to note itself, on
+    /// up to nine threads: 165 ms a frame of all threads' waiting, 17 of it
+    /// on the thread of the heaps' records the submitting thread waits for
+    /// (timeline tl20-k, 2026-12-20). A slot written meanwhile is found by
+    /// the next pass, as one written after this one.
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
-        let (due, census) = {
+        let mut due = Due::default();
+        let mut census = [0u64; 5];
+        let most = texture_scan();
+        let mut from = Some(0);
+        while let Some(at) = from {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
-        };
+            if at == 0 {
+                census[0] = textures.slots.len() as u64;
+            }
+            from = textures.scan(at, most, frame, max > 0, &mut due, &mut census);
+        }
         (TextureQueue::in_order(due, max), census)
     }
 
@@ -5730,6 +5785,26 @@ mod tests {
             assert_ne!(copy.span().0, start + off, "its buffer's copy");
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
+        }
+    }
+
+    /// Looked through a few slots at a time, the queue gives the slots due
+    /// and the counts it gives looked through at once.
+    #[test]
+    fn the_texture_queue_scanned_in_pieces_is_the_same() {
+        let mut q = TextureQueue::default();
+        for i in 0..11u32 {
+            q.written(3 * i, u64::from(i) + 1, u64::from(i % 4), false);
+        }
+        q.later(6, q.slots[&6].write, 2, 8);
+        for most in [1, 2, 3, 4, 11, 12, usize::MAX] {
+            let (mut due, mut census) = (Due::default(), [q.slots.len() as u64, 0, 0, 0, 0]);
+            let mut from = Some(0);
+            while let Some(at) = from {
+                from = q.scan(at, most, 3, true, &mut due, &mut census);
+            }
+            assert_eq!(census, q.census(3), "{most} a time");
+            assert_eq!(TextureQueue::in_order(due, 100), q.due(3, 100), "{most} a time");
         }
     }
 

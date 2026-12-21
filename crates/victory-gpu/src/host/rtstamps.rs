@@ -148,16 +148,55 @@ const IN_SEGMENT: usize = usize::MAX;
 struct Seg {
     pair: usize,
     work: Vec<(usize, Kind)>,
+    /// The pair of the list's prologue, if the segment is its first: told
+    /// the segment's first work ([`PROLOGUE_FIRST`]).
+    prologue: Option<usize>,
 }
+
+/// The first work after a list's prologue, by the prologue's pair: its
+/// pipeline (as the sums name them), for the prologues' time by what follows.
+static PROLOGUE_FIRST: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 
 /// Open segments by list (the command list's address).
 static OPEN: Mutex<Option<HashMap<usize, Seg>>> = Mutex::new(None);
 
-/// A closed segment not read yet.
+/// A closed segment not read yet; `compute`: of a list of the title's compute
+/// queues ([`title_kind`]).
 struct SegPending {
     pair: usize,
     work: Vec<(usize, Kind)>,
     frame: u64,
+    compute: bool,
+}
+
+/// The host lists that record a list of the title's compute queues
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`, 2), by address, set at each reset
+/// ([`title_kind`]): their segments, gaps and prologues are also summed apart,
+/// the most a compute queue of the host beside the drawing could take off the
+/// graphics queue (2026-12-18: everything runs on one host queue).
+static COMPUTE_LISTS: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// A host list was reset to record a title list of type `kind` (2: compute).
+pub(crate) fn title_kind(list: &ID3D12GraphicsCommandList, kind: u32) {
+    if !segments() {
+        return;
+    }
+    let key = list.as_raw() as usize;
+    let mut set = COMPUTE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if kind == 2 {
+        set.insert(key);
+    } else {
+        set.remove(&key);
+    }
+}
+
+fn is_compute(list: &ID3D12GraphicsCommandList) -> bool {
+    COMPUTE_LISTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&(list.as_raw() as usize)))
 }
 
 #[derive(Default)]
@@ -169,9 +208,203 @@ struct SegSums {
     by_pipeline: HashMap<usize, (Kind, f64, u64)>,
     segments: u64,
     lost: u64,
+    /// Gaps inside a list, from a segment's end (after the title's
+    /// barrier) to the next segment's start: pairs not read yet (pair,
+    /// frame, a prologue, of a compute queue's list), and those read (count, ticks).
+    gap_pending: Vec<(usize, u64, bool, bool, u32)>,
+    gaps: u64,
+    gap_ticks: u64,
+    /// The same from a list's start to its first segment (ours ahead of the
+    /// title's first work: [list_opened]).
+    prologues: u64,
+    prologue_ticks: u64,
+    /// The preludes' parts ([`prelude_start`]): pairs not read yet (pair,
+    /// frame, part, items), and by part those read (count, ticks, items).
+    prelude_pending: Vec<(usize, u64, usize, u32)>,
+    prelude_parts: [(u64, u64, u64); PRELUDE_PARTS.len()],
+    /// The preludes' transitions to the states their lists start with, by
+    /// (state before, state after): how many.
+    prelude_states: HashMap<(u32, u32), u64>,
+    /// Of the lists of the title's compute queues ([`title_kind`]): segments
+    /// and their ticks, gaps' ticks, prologues and their ticks, and by
+    /// pipeline (kind, share of ticks, works).
+    compute_segments: u64,
+    compute_ticks: u64,
+    compute_gap_ticks: u64,
+    compute_prologues: u64,
+    compute_prologue_ticks: u64,
+    compute_pipelines: HashMap<usize, (Kind, f64, u64)>,
+    /// Of the prologues, those with barriers recorded in them
+    /// ([`barriers_recorded`]): how many, their ticks, the barriers.
+    prologues_barred: u64,
+    prologue_barred_ticks: u64,
+    prologue_barriers: u64,
+    /// The prologues by the first work after them ([`PROLOGUE_FIRST`]):
+    /// how many, their ticks.
+    prologue_by_first: HashMap<usize, (u64, u64)>,
+}
+
+/// The parts of a prelude (`HostList::prelude`) timed in segment mode, and
+/// (last) the compare of copies in the card's memory after a submission's
+/// lists (2026-12-15: ~10 ms a frame in 24 lists in a timing run).
+pub(crate) const PRELUDE_PARTS: [&str; 6] = [
+    "preludes, whole",
+    "preludes, into the copy states",
+    "preludes, copies between depth textures and their colour twins",
+    "preludes, uploads of title-written textures",
+    "preludes, transitions to the states the list starts with",
+    "the compare of copies in the card's memory after the lists, its passes",
+];
+
+/// Segment mode: a stamp in a prelude ahead of a part of it; its pair, for
+/// [`prelude_end`]. A prelude runs in its own list right ahead of its list
+/// (2026-12-15: 60 a frame in a timing run, ~10 ms, against 61.7 list
+/// starts that held ~24 ms of the card's time).
+pub(crate) fn prelude_start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
+    if !preludes_timed() {
+        return None;
+    }
+    compare_start(list)
+}
+
+/// `VICTORY_PRELUDE_STAMPS=1` (segment mode): the preludes timed by part.
+/// Off by default: each pair's read-back waits for the card, and with them
+/// (`seg-pre-k`, 2026-12-16) the lists' starts fell from ~24 ms to 0 while
+/// the frame did not get faster: the time moved out of every window. The
+/// preludes themselves came to 0.6 ms a frame, those waits included.
+pub(crate) fn preludes_timed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| segments() && std::env::var_os("VICTORY_PRELUDE_STAMPS").is_some_and(|v| v == "1"))
+}
+
+/// Segment mode: a stamp ahead of the compare's passes (or of a part of a
+/// prelude, [`prelude_start`]); its pair, for [`prelude_end`].
+pub(crate) fn compare_start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
+    if !segments() {
+        return None;
+    }
+    let ring = ring()?;
+    let pair = (NEXT.fetch_add(1, Relaxed) as usize) % PAIRS;
+    // SAFETY: an open list; the query is inside the heap.
+    unsafe { list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32) };
+    Some(pair)
+}
+
+/// The end of a part of a prelude, `items` barriers or copies in it.
+pub(crate) fn prelude_end(list: &ID3D12GraphicsCommandList, pair: Option<usize>, part: usize, items: u32) {
+    let (Some(pair), Some(ring)) = (pair, RING.get().and_then(Option::as_ref)) else {
+        return;
+    };
+    // SAFETY: an open list; queries and destination inside heap and buffer.
+    unsafe {
+        list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32 + 1);
+        list.ResolveQueryData(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32, 2, &ring.back, 16 * pair as u64);
+    }
+    let mut sums = SEGS.lock().unwrap_or_else(|e| e.into_inner());
+    sums.get_or_insert_with(Default::default).prelude_pending.push((pair, crate::frame::current(), part, items));
+}
+
+/// Segment mode: the transitions a prelude records to its list's first
+/// states, by (state before, state after).
+pub(crate) fn prelude_states(states: &[(u32, u32)]) {
+    if !segments() || states.is_empty() {
+        return;
+    }
+    let mut sums = SEGS.lock().unwrap_or_else(|e| e.into_inner());
+    let sums = sums.get_or_insert_with(Default::default);
+    for &key in states {
+        *sums.prelude_states.entry(key).or_default() += 1;
+    }
+}
+
+/// `VICTORY_PRELUDE_DRAIN=1` (segment mode): a prelude ends with a barrier
+/// that waits for all of its work, so that its window holds that work
+/// whether a stamp waits for the work ahead of it or not.
+pub(crate) fn prelude_drain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| segments() && std::env::var_os("VICTORY_PRELUDE_DRAIN").is_some_and(|v| v == "1"))
 }
 
 static SEGS: Mutex<Option<SegSums>> = Mutex::new(None);
+
+/// Open gaps by list: the pair whose start stamp went in after a segment
+/// ended at a barrier of the title's ([`gap_after_barrier`]).
+static GAPS: Mutex<Option<HashMap<usize, (usize, bool, u32)>>> = Mutex::new(None);
+
+/// After a barrier group of the title's ended a segment of `list`
+/// ([`boundary`]): a gap's start stamp, closed by the list's next segment
+/// ([`open_segment`]). What falls in it is ours (transitions, copies, heap
+/// and root setting between the title's works) and the card's front end.
+pub(crate) fn gap_after_barrier(list: &ID3D12GraphicsCommandList) {
+    if !segments() {
+        return;
+    }
+    let Some(ring) = RING.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let pair = (NEXT.fetch_add(1, Relaxed) as usize) % PAIRS;
+    // SAFETY: an open list; the query is inside the heap.
+    unsafe { list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32) };
+    GAPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(list.as_raw() as usize, (pair, false, 0));
+}
+
+/// A host list was reset to be recorded: a prologue's start stamp, closed by
+/// its first segment ([open_segment]).
+pub(crate) fn list_opened(list: &ID3D12GraphicsCommandList) {
+    if !segments() {
+        return;
+    }
+    let Some(ring) = RING.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let pair = (NEXT.fetch_add(1, Relaxed) as usize) % PAIRS;
+    // SAFETY: an open list; the query is inside the heap.
+    unsafe { list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32) };
+    GAPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(list.as_raw() as usize, (pair, true, 0));
+}
+
+/// `n` barriers were recorded into `list` (`crate::host::rec::Rec::barriers`,
+/// the host's state changes and the title's barriers): counted against its
+/// open prologue, if any, to tell what the lists' starts spend their time on.
+pub(crate) fn barriers_recorded(list: &ID3D12GraphicsCommandList, n: usize) {
+    if !segments() {
+        return;
+    }
+    if let Some(gaps) = GAPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && let Some(open) = gaps.get_mut(&(list.as_raw() as usize))
+        && open.1
+    {
+        open.2 = open.2.saturating_add(n as u32);
+    }
+}
+
+/// At the close of `list`: its open gap, if any, is left unread (what follows
+/// is the next list's, counted outside both).
+pub(crate) fn drop_gap(list: &ID3D12GraphicsCommandList) {
+    if let Some(gaps) = GAPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        gaps.remove(&(list.as_raw() as usize));
+    }
+}
+
+/// Closes the open gap of `list`, if any, ahead of its next segment; the
+/// pair, if it was the list's prologue.
+fn close_gap(list: &ID3D12GraphicsCommandList, ring: &Ring) -> Option<usize> {
+    let pair = GAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|gaps| gaps.remove(&(list.as_raw() as usize)));
+    let (pair, prologue, barriers) = pair?;
+    // SAFETY: an open list; queries and destination inside heap and buffer.
+    unsafe {
+        list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32 + 1);
+        list.ResolveQueryData(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32, 2, &ring.back, 16 * pair as u64);
+    }
+    let compute = is_compute(list);
+    let mut sums = SEGS.lock().unwrap_or_else(|e| e.into_inner());
+    sums.get_or_insert_with(Default::default).gap_pending.push((pair, crate::frame::current(), prologue, compute, barriers));
+    prologue.then_some(pair)
+}
 
 /// Opens a segment for `list` if none is open: its start stamp goes ahead of
 /// the work about to be recorded.
@@ -182,10 +415,11 @@ fn open_segment(list: &ID3D12GraphicsCommandList, ring: &Ring) {
     if open.contains_key(&key) {
         return;
     }
+    let prologue = close_gap(list, ring);
     let pair = (NEXT.fetch_add(1, Relaxed) as usize) % PAIRS;
     // SAFETY: an open list; the query is inside the heap.
     unsafe { list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair as u32) };
-    open.insert(key, Seg { pair, work: Vec::new() });
+    open.insert(key, Seg { pair, work: Vec::new(), prologue });
 }
 
 /// Where the card waits anyway (a barrier group of the title's, the close of
@@ -210,16 +444,91 @@ pub(crate) fn boundary(list: &ID3D12GraphicsCommandList) {
         list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * seg.pair as u32 + 1);
         list.ResolveQueryData(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * seg.pair as u32, 2, &ring.back, 16 * seg.pair as u64);
     }
+    let compute = is_compute(list);
     let mut sums = SEGS.lock().unwrap_or_else(|e| e.into_inner());
     sums.get_or_insert_with(Default::default).pending.push(SegPending {
         pair: seg.pair,
         work: seg.work,
         frame: crate::frame::current(),
+        compute,
     });
 }
 
 /// Reads the segments of frames that have run.
 fn read_segments(ring: &Ring, sums: &mut SegSums, now: u64) {
+    let parts = std::mem::take(&mut sums.prelude_pending);
+    for (pair, frame, part, items) in parts {
+        if frame + 3 > now {
+            sums.prelude_pending.push((pair, frame, part, items));
+            continue;
+        }
+        // SAFETY: inside the mapping; the card writes whole words.
+        let (start, end) = unsafe {
+            let at = (ring.data as *mut u64).add(2 * pair);
+            (at.read_volatile(), at.add(1).read_volatile())
+        };
+        if start == 0 || end == 0 {
+            if frame + 30 > now {
+                sums.prelude_pending.push((pair, frame, part, items));
+            }
+            continue;
+        }
+        // SAFETY: as above.
+        unsafe {
+            let at = (ring.data as *mut u64).add(2 * pair);
+            at.write_volatile(0);
+            at.add(1).write_volatile(0);
+        }
+        let p = &mut sums.prelude_parts[part];
+        *p = (p.0 + 1, p.1 + end.saturating_sub(start), p.2 + u64::from(items));
+    }
+    let gaps = std::mem::take(&mut sums.gap_pending);
+    for (pair, frame, prologue, compute, barriers) in gaps {
+        if frame + 3 > now {
+            sums.gap_pending.push((pair, frame, prologue, compute, barriers));
+            continue;
+        }
+        // SAFETY: inside the mapping; the card writes whole words.
+        let (start, end) = unsafe {
+            let at = (ring.data as *mut u64).add(2 * pair);
+            (at.read_volatile(), at.add(1).read_volatile())
+        };
+        if start == 0 || end == 0 {
+            if frame + 30 > now {
+                sums.gap_pending.push((pair, frame, prologue, compute, barriers));
+            }
+            continue;
+        }
+        // SAFETY: as above.
+        unsafe {
+            let at = (ring.data as *mut u64).add(2 * pair);
+            at.write_volatile(0);
+            at.add(1).write_volatile(0);
+        }
+        let took = end.saturating_sub(start);
+        if prologue {
+            sums.prologues += 1;
+            sums.prologue_ticks += took;
+            if compute {
+                sums.compute_prologues += 1;
+                sums.compute_prologue_ticks += took;
+            }
+            if barriers > 0 {
+                sums.prologues_barred += 1;
+                sums.prologue_barred_ticks += took;
+                sums.prologue_barriers += u64::from(barriers);
+            }
+            let first = PROLOGUE_FIRST.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|f| f.remove(&pair));
+            let e = sums.prologue_by_first.entry(first.unwrap_or(0)).or_default();
+            *e = (e.0 + 1, e.1 + took);
+        } else {
+            sums.gaps += 1;
+            sums.gap_ticks += took;
+            if compute {
+                sums.compute_gap_ticks += took;
+            }
+        }
+    }
     let pending = std::mem::take(&mut sums.pending);
     for p in pending {
         if p.frame + 3 > now {
@@ -255,6 +564,15 @@ fn read_segments(ring: &Ring, sums: &mut SegSums, now: u64) {
             let e = sums.by_pipeline.entry(pso).or_insert((kind, 0.0, 0));
             e.1 += took as f64 / n;
             e.2 += 1;
+        }
+        if p.compute {
+            sums.compute_segments += 1;
+            sums.compute_ticks += took;
+            for &(pso, kind) in &p.work {
+                let e = sums.compute_pipelines.entry(pso).or_insert((kind, 0.0, 0));
+                e.1 += took as f64 / n;
+                e.2 += 1;
+            }
         }
         content.truncate(4);
         let c = sums.by_content.entry(content).or_default();
@@ -311,6 +629,17 @@ impl Host {
 
 /// The first stamp of a dispatch about to be recorded into `list`; the pair's
 /// place, for [`after`].
+/// In segment mode ([`segments`]): a copy, clear or resolve of the title's
+/// about to be recorded into `list` is work, in a segment as a draw is (until
+/// 15/12 it fell in the list's prologue or a gap, counted as ours).
+pub(crate) fn title_op(list: &ID3D12GraphicsCommandList) {
+    if !segments() {
+        return;
+    }
+    let pair = before(list);
+    after(list, pair, Kind::Other, 2, "the title's copies, clears and resolves");
+}
+
 pub(crate) fn before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
     if !on() {
         return None;
@@ -339,6 +668,11 @@ pub(crate) fn after(list: &ID3D12GraphicsCommandList, pair: Option<usize>, kind:
             .as_mut()
             .and_then(|open| open.get_mut(&(list.as_raw() as usize)))
         {
+            if seg.work.is_empty()
+                && let Some(prologue) = seg.prologue.take()
+            {
+                PROLOGUE_FIRST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(prologue, pso);
+            }
             seg.work.push((pso, kind));
         }
         let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -476,7 +810,69 @@ fn segment_line(ring: &Ring, frames: f64) {
         ms(all as f64),
         sums.lost as f64 / frames
     );
+    tracing::info!(
+        "the card's time per frame in the gaps inside lists, from a segment's end to the next one's start (ours between the title's works): {:.1} gaps, {:.1} ms",
+        sums.gaps as f64 / frames,
+        ms(sums.gap_ticks as f64)
+    );
+    tracing::info!(
+        "the card's time per frame from a list's start to its first segment (ours ahead of the title's first work): {:.1} lists, {:.1} ms; of them, with barriers recorded before the first work: {:.1} lists, {:.1} ms, {:.1} barriers",
+        sums.prologues as f64 / frames,
+        ms(sums.prologue_ticks as f64),
+        sums.prologues_barred as f64 / frames,
+        ms(sums.prologue_barred_ticks as f64),
+        sums.prologue_barriers as f64 / frames
+    );
+    sums.prologues_barred = 0;
+    sums.prologue_barred_ticks = 0;
+    sums.prologue_barriers = 0;
+    {
+        let named = |pso: usize| if pso == 0 { "(no work told)".to_owned() } else { names.get(&pso).map_or("?", String::as_str).to_owned() };
+        let mut by: Vec<(usize, (u64, u64))> = sums.prologue_by_first.drain().collect();
+        by.sort_unstable_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
+        let text: Vec<String> = by.iter().take(12).map(|(pso, (n, t))| format!("{:.2} ms in {:.1} {}", ms(*t as f64), *n as f64 / frames, named(*pso))).collect();
+        tracing::info!("the lists' prologues per frame by the first work after them: {}", text.join(", "));
+    }
+    for (part, (n, ticks, items)) in std::mem::take(&mut sums.prelude_parts).into_iter().enumerate() {
+        if n > 0 {
+            tracing::info!(
+                "the card's time per frame in lists of ours, {}: {:.1} lists, {:.2} ms, {:.1} barriers, copies or passes{}",
+                PRELUDE_PARTS[part],
+                n as f64 / frames,
+                ms(ticks as f64),
+                items as f64 / frames,
+                if prelude_drain() { " (each prelude drained at its end)" } else { "" }
+            );
+        }
+    }
+    let mut states: Vec<((u32, u32), u64)> = sums.prelude_states.drain().collect();
+    states.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
+    if !states.is_empty() {
+        let text: Vec<String> = states.iter().take(12).map(|((a, b), n)| format!("{a:#x}->{b:#x} {:.1}", *n as f64 / frames)).collect();
+        tracing::info!("the preludes' transitions to their lists' first states per frame, by states: {}", text.join(", "));
+    }
+    sums.gaps = 0;
+    sums.gap_ticks = 0;
+    sums.prologues = 0;
+    sums.prologue_ticks = 0;
     let name = |pso: &usize| names.get(pso).map_or("?", String::as_str).to_owned();
+    let mut top: Vec<(usize, (Kind, f64, u64))> = sums.compute_pipelines.drain().collect();
+    top.sort_unstable_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let pipes: Vec<String> = top.iter().take(12).map(|(pso, (_, share, n))| format!("{:.2} ms in {:.1} {}", ms(*share), *n as f64 / frames, name(pso))).collect();
+    tracing::info!(
+        "the card's time per frame in lists of the title's compute queues (all on the one host queue): {:.1} segments {:.2} ms, gaps inside them {:.2} ms, {:.1} prologues {:.2} ms; by pipeline: {}",
+        sums.compute_segments as f64 / frames,
+        ms(sums.compute_ticks as f64),
+        ms(sums.compute_gap_ticks as f64),
+        sums.compute_prologues as f64 / frames,
+        ms(sums.compute_prologue_ticks as f64),
+        pipes.join(", ")
+    );
+    sums.compute_segments = 0;
+    sums.compute_ticks = 0;
+    sums.compute_gap_ticks = 0;
+    sums.compute_prologues = 0;
+    sums.compute_prologue_ticks = 0;
     let mut top: Vec<(usize, (Kind, f64, u64))> = sums.by_pipeline.drain().collect();
     top.sort_unstable_by(|a, b| b.1.1.total_cmp(&a.1.1));
     for (pso, (kind, share, n)) in top.into_iter().take(30) {

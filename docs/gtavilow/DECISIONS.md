@@ -56,6 +56,109 @@ As ferramentas do Claude rodam numa sandbox: o que ele grava fora das pastas da 
 procura lá primeiro), cópia do `msvc-env.ps1` em `.local\`, e cada rodada grava `console.txt` ao lado
 do `memwatch.csv` (a pasta de rodadas fica em `D:\`, gravada pelo processo do usuário e legível pelo Claude).
 
+**D-071 (2026-12-20). O perfil low desenha o mundo a 0,4 da tela** (`VICTORY_RENDER_SCALE=0.4`, escalado pelo upscaler do próprio jogo): 14,14/14,19 fps contra 13,38 a 0,5 (+6 %, `rs40-k`). Escolha do usuário, que pediu para não mexer mais nisso. Quem quiser a imagem mais nítida passa `VICTORY_RENDER_SCALE = '0.5'` em `-More`.
+
+**D-070 (2026-12-20). Os blocos quentes dos guardas e a prioridade das threads de lista ficam desligados.** `VICTORY_GUARD_HOT` (1000 e 250) não muda nada: 7 de ~290 blocos por quadro achados quentes, porque o bloco tinha de ser escrito de novo até 50 ms depois do descanso, e esses são escritos uma vez por quadro (~71 ms a 14 fps). Alargar essa folga para 200 ms acha os quentes, mas cada um passa a contar como escrito em toda pergunta: as cópias para a placa dobram (8 → 17,6 ms por quadro) e o fps cai 11 % (12,34/12,42 contra 14,00/13,77). A folga não ficou no código. `VICTORY_THIN_PRIORITY=-1` corta as esperas do título nas travas dos guardas de 15–24 para 9–10 ms por quadro sem mudar o fps (13,65/13,95 contra 14,00/13,77, a placa 88–92 % ocupada): fica desligada até a placa deixar de ser o muro. Motivo novo para reabrir: o fps limitado pela CPU de novo (escala menor, placa mais leve).
+
+**D-069 (2026-12-20). As chamadas dos programas de mesh grandes voltam a entrar nas rodadas seguradas, com uma fatia
+maior** (`VICTORY_MESH_BIG_SLICE_KB`, 32 768 por padrão, em todos os perfis). Desde a D-067 essas chamadas rodavam
+sozinhas, cada uma com três esperas pela placa: 77 por quadro, 4,0 ms de placa. Agora uma rodada com uma delas dá a todas
+as chamadas uma fatia de 32 MiB (736 grupos do maior programa; um registro pediu no máximo 465) e segura até 192 MiB de
+saída, ou seja, 6 chamadas. No par com stamps os trechos da placa somam 52,3 ms por quadro contra 54,4; nenhum registro
+rodou vazio. O fps sobe pouco (ABBA 12,81/13,89 contra 12,47/13,95; o par 13,27 contra 12,96). `-More
+@{VICTORY_MESH_BIG_SLICE_KB='0'}`: sozinhas, como antes. O item 8 (`VICTORY_MESH_FLIP`, inconclusivo) segue desligado e foi
+enviado junto, porque não muda nada com a chave desligada.
+
+**D-068 (2026-12-20). A passada de texturas percorre a fila de texturas escolhidas por índice em pedaços**
+(`VICTORY_TEXTURE_SCAN`, 1 024 entradas por vez, em todos os perfis), soltando a trava entre eles, em vez de percorrê-la
+inteira duas vezes com a trava presa. O resultado é o mesmo (teste). Na linha do tempo as esperas por essa trava em
+`queue_texture` caem de 123 para 72 ms por quadro somando as threads, e a thread de envio espera os registros dos heaps
+4,0 ms por quadro contra 8,2; o fps fica igual (a placa 89–90 % ocupada de dia). `-More @{VICTORY_TEXTURE_SCAN='0'}`:
+de uma vez, como antes.
+
+**D-067 (2026-12-20). Um programa de mesh cujos grupos não couberam na fatia de uma rodada segurada roda as chamadas
+seguintes sozinho** (`VICTORY_MESH_BIG`, ligado por padrão em todos os perfis). O passe de conversão anota na palavra 20 do
+orçamento da lista o número do programa da chamada que recusou; o host lê com as notas do orçamento e marca o pipeline.
+Sem isso, ~1,1 registro por quadro rodava vazio (um objeto fora da imagem). Com isso, 0 (`big*`), 115–150 chamadas por
+quadro sozinhas e o fps igual (12,44 contra 12,46). É correção de imagem, não de desempenho. `-More @{VICTORY_MESH_BIG='0'}`:
+como antes.
+
+**D-066 (2026-12-20). O perfil low divide o lock das guardas do write watch** (`VICTORY_PORT_GUARD=1`, o port #6 do
+renderer, que já existia desligado). Faltas de página e refreshes tomam o lock compartilhado, com uma reivindicação por
+bloco de 64 KiB. Alternado de dia (`pg*`): as esperas por ele 20–22 ms por quadro somando as threads, contra 99–102 (as
+do título 18–19 contra 81–86); os refreshes 14,8/16,4 ms contra 18,4/20,4; o fps igual (12,45/12,48 contra 12,21/12,61),
+porque a placa ficou 87–90 % ocupada. Entra mesmo sem fps: libera ~0,8 núcleo numa CPU cheia e encurta a thread de
+envio, que precisa cair para os 20 fps. A medida de 29/11 (`amdum5-k`, junto com outras quatro chaves, a ~3 fps) não
+separava o efeito dele. `-More @{VICTORY_PORT_GUARD=''}`: o lock inteiro, como antes. O descanso maior das guardas
+(`VICTORY_GUARD_REST=10000`) foi medido junto e não entra.
+
+**D-065 (2026-12-20). O perfil low reseta os allocators das nossas listas fora da thread de envio, e só texturas
+esperam ficar residentes** (`VICTORY_RESET_ASIDE=1`, `VICTORY_WAIT_RESIDENT=textures`). O reset de um allocator é
+trabalho do driver (com uma consulta do estado do dispositivo dentro), ~5 % da CPU da thread de envio (`prof-now-k`); numa
+thread à parte, a placa fica parada atrás da thread 6,6/7,0 ms por quadro em vez de 9,8/10,1, e o fps vai a 13,94/13,85
+contra 13,72/13,65 (`reset*`). As esperas da memória nova até a placa mapeá-la eram ~3 100 por minuto; com só texturas
+esperando, uma rodada espera 12–14 s em vez de 42–46 (`wr*`), sem mudar o fps (a maior parte não estava no caminho
+crítico), e sobra CPU às threads que gravam as listas. Buffers só são nomeados por listas gravadas depois de existirem.
+`-More @{VICTORY_RESET_ASIDE=''; VICTORY_WAIT_RESIDENT=''}` volta ao de antes.
+
+**D-064 (2026-12-19). O perfil low compara só o que mudou do heap grande e deixa o fill do anel de constantes seguir**
+(`VICTORY_HOT_COMPARE=1`, `VICTORY_FILL_TITLE=2`; e `VICTORY_KEEP_REFUSALS`, ligado por padrão em todo perfil). O teto
+medido (`ceil-k`: a placa 69 % ocupada, 14,46 fps) mostra a thread de envio como o muro, e a placa como o segundo: os
+dois precisam cair para os 20 fps. A comparação do heap de 174 MB passa de 3,0 para 1,5 ms da placa, as mesmas páginas
+buscadas, nenhuma mudança achada atrasada (`seg-hot2-*`). O fill de 0x180 bytes do anel de constantes deixa de esvaziar a
+placa: +2,2 % (`fill2-*` contra `fill0-*`). As recusas do kernel ao write watch (~120–200 por quadro) passam a ser
+lembradas até a memória do título mudar. O que pode dar errado: um pedaço do heap que a placa escreve pela primeira vez
+em 2 048 comparações volta à memória do título até 16 comparações depois; uma constante que um shader escreva numa página
+sem escrita de shader em 600 quadros é lida como era antes do voo. `-More @{VICTORY_HOT_COMPARE=''; VICTORY_FILL_TITLE=''}`
+volta ao de antes.
+
+**D-063 (2026-12-18). O perfil low tira as checagens de borda do seno e do cosseno** (`VICTORY_GCN_FLOAT=87`: o 23 de
+antes mais o bit 64, `TRIG`; `-More @{VICTORY_GCN_FLOAT='23'}` volta). O console só traz código de máquina, e cada
+`v_sin_f32`/`v_cos_f32` dele (ângulo em voltas) virava ~10 instruções na RX 580. O `TRIG` mantém a redução exata das
+voltas e tira os dois selects (o -0 vira +0; o seno de meia volta e o cosseno de um quarto saem ~1e-7, não 0). O passe
+mais pesado do mundo, `22f49712`, cai de 6,11 para 5,84–5,87 ms na placa (stamps alternados), e a imagem fica igual
+(`cap-trig-k2`). A primeira rodada depois de uma mudança na chave traduz e compila tudo de novo (3 fps por minutos).
+Descartado por ora: tirar também a redução (mais 2 instruções por chamada, com perda de precisão em ângulos grandes).
+
+**D-062 (2026-12-18). A fila de compute do host (async compute) fica para depois.** Os stamps de trechos agora somam à
+parte as listas das filas de compute do título (`seg-q-k`): 3,2–3,4 ms da placa por quadro, de ~65, em ~43 passes
+pequenos. Rodar essas listas numa fila do tipo compute ao lado do desenho, como o `LARP_ASYNC_COMPUTE` do VODKA, tiraria
+no máximo ~5 %, e pede o envio em duas filas com as esperas entre elas (o `queues.rs` da linha `larp`). Volta à mesa se a
+parte do compute crescer (outra cena, a cidade) ou se o resto da placa ficar pequeno.
+
+**D-061 (2026-12-18). Os grupos de mesh seguram as trocas de stencil, topologia e buffer de índice**
+(`VICTORY_MESH_RUN_KEEP`, ligado por padrão; `0` volta ao de antes). Cada chamada segurada guarda a referência de
+stencil da sua hora, e o desenho dela a põe. No corte os grupos vão de 238 por quadro (15 chamadas) para 107 (34), e a
+placa trabalha ~3 ms a menos por quadro (os grupos 11,0 para 6,4 ms nos stamps). A imagem fica igual (`cap-keep-k`). O
+fps não muda agora (13,32/13,58 contra 13,35/13,50): a thread de envio passa a ser o limite. Fica porque o ganho da placa
+aparece quando a thread andar mais rápido.
+
+**D-060 (2026-12-17). O mimalloc é o alocador do Rust, em todos os builds.** O perfil de amostras no corte (`prof-low-k`)
+mostrou a thread de envio, o limite desde a D-058, com 16 % do tempo dentro do heap do Windows, 9,2 % esperando o lock
+dele; as threads de lista esperavam ali 8,2 %. Com o mimalloc (heaps por thread; o crate `mimalloc` 0.1.52 com as opções
+de pouca memória do VODKA v0.4.0, purga a 200 ms e páginas sob demanda), alternado no corte contra o exe anterior:
+13,59 / 13,67 / 13,65 fps contra 12,28 / 12,25 / 12,24 (+11,3 %), mais um par limpo 13,72 contra 11,28 (o quarto, sujo
+por outra carga na CPU, não conta), e a placa parada atrás da thread de envio cai de 15,4 para 3,4–4,6 ms por quadro
+(ocupada ~95 %). O privado do processo sobe ~200 MB e o working set ~1,4 GB; a RAM livre fica na faixa da base. Não há
+switch: o alocador global se escolhe na compilação (o contador dos builds de diagnóstico fica em volta dele). Em 11/12 (D-052) o
+mimalloc tinha sido deixado de lado porque a CPU não era o limite; com a neblina fora (D-058), passou a ser.
+
+**D-059 (2026-12-17). `VICTORY_PORT_JOURNAL=1` no perfil low.** Com a neblina fora (D-058) a placa espera a thread de
+envio ~12 ms por quadro, e a thread esperava 6–8 ms pelos registros dos heaps. O switch (porte #7 do renderer, desligado
+por padrão) pede a rodada dos heaps quando o título envia e põe as notas do write watch sob travas próprias: a espera
+cai para 2,3–3,5 ms, e em quatro pares alternados no corte 12,48 / 12,66 / 12,52 / 12,56 fps contra 12,47 / 12,33 /
+12,48 / 12,29 (+1,3 %, ganhou os quatro). Em 05/12 tinha sido medido só junto com outros quatro switches, com outro
+gargalo. `-More @{VICTORY_PORT_JOURNAL=''}` volta ao de antes.
+
+**D-058 (2026-12-16). O perfil low deixa de fora as nuvens e a neblina volumétrica e os raios das sondas de tela**
+(escolha do usuário em 15 e 16/12: "não precisamos de sombras de cabelo, reflexos nem dispersão"; "sim, desliga" os raios).
+137 passes por `VICTORY_SKIP_PIPELINES` no `play.ps1`: o grupo "fog" (129) e "sprays" + "sptrace" (8) das listas da RX 580
+do `oldwolf` (`533901a4a`, bymsec). No corte: 12,21 / 12,84 fps contra 11,60 / 11,60 (com as máscaras do cabelo fora
+também; sem elas o ganho deve ser ~1 % menor). A captura `cap-low-k` sai limpa. **Ficam:** as máscaras de sombra do
+cabelo (`0a5ecfee`; fora, deixam ladrilhos escuros nas costas), os reflexos (custam ~0 ms aqui) e a resolução das sondas
+de tela (`34fb51b8`, que eu tinha chamado de "reflexos": sem ela, tudo preto). `-More @{VICTORY_SKIP_PIPELINES=''}`
+desenha tudo de novo. Só em builds diagnostics, como o do release.
+
 **D-057 (2026-12-14). As sombras distantes sem os draws de mesh ficam como opção, desligada; a escolha é do usuário**
 (`VICTORY_SKIP_SHADOW_MESH=1` ou `keep=N`; do nomesh patch do darner via PR #381 do VODKA). Medido no corte: +1 a +4 %
 (11,73/11,78 contra 11,63/10,93), trocando as sombras distantes do cenário. É uma troca de qualidade, como a densidade de

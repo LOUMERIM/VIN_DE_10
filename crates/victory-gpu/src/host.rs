@@ -1169,6 +1169,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         if state.0 == target && state.1.is_none() {
             state.1 = Some((std::time::Instant::now(), worked(), presented()));
             CARD_IDLE.store(true, Ordering::Relaxed);
+            CARD_IDLE_SINCE.store(now_us() + 1, Ordering::Relaxed);
         }
     }
 }
@@ -1830,6 +1831,12 @@ pub(crate) struct HostList {
     /// and ends every recording common). Not upload memory: the card may
     /// not write that, nor may a barrier move it out of its read state.
     mesh_out: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// With `crate::mesh_indirect::flip_on`: the set of shared indirect mesh
+    /// memory the last held run used ([`MESH_SHARED`]), whose data buffer
+    /// its draws read and whose commands buffer (if it had records) they
+    /// executed, not yet moved back to unordered access
+    /// ([`HostList::mesh_back_take`]).
+    mesh_back: Mutex<Option<MeshBack>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -3030,6 +3037,92 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// A part of a large declared range ([`hot`]): of the turn, or lately
+    /// changed; `None`: a range as declared.
+    part: Option<bool>,
+}
+
+impl CardRange {
+    /// Tells [`hot`] what the compare found in this range, if it is one of
+    /// its parts.
+    fn hot_found(&self, differs: &[u32]) {
+        if let (Some(turn), true) = (self.part, self.compared) {
+            hot::found(&self.shadow, &self.span, turn, |p| differs.get((self.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+        }
+    }
+}
+
+/// Diagnostics: the compare's ranges by (title address, bytes) as declared:
+/// compares, pieces compared, pieces found changed (`compared_line`).
+#[cfg(feature = "diagnostics")]
+static COMPARED: Mutex<Option<std::collections::HashMap<(usize, usize), [u64; 3]>>> = Mutex::new(None);
+
+/// Diagnostics: what the compare found in `plan`'s declared ranges.
+#[cfg(feature = "diagnostics")]
+fn note_compared(plan: &CardPlan, differs: &[u32]) {
+    let mut all = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(Default::default);
+    for r in plan.ranges.iter().filter(|r| r.compared && !r.picked) {
+        let changed = (0..r.span.pieces).filter(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d))).count();
+        let e = all.entry((r.declared.0, r.declared.1 - r.declared.0)).or_default();
+        e[0] += 1;
+        e[1] += u64::from(r.span.pieces);
+        e[2] += changed as u64;
+    }
+}
+
+/// Diagnostics, for the frame lines: [`COMPARED`] per frame, the ranges
+/// with the most pieces compared.
+#[cfg(feature = "diagnostics")]
+fn compared_line(frames: f64) {
+    let all = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if all.is_empty() {
+        return;
+    }
+    let sum = all.values().fold([0u64; 3], |s, v| [s[0] + v[0], s[1] + v[1], s[2] + v[2]]);
+    let mut all: Vec<_> = all.into_iter().collect();
+    all.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[1]));
+    // By size: how much of what is compared comes from large ranges.
+    let mut by_size = [[0u64; 2]; 5];
+    for ((_, bytes), v) in &all {
+        let k = match *bytes {
+            b if b <= 1 << 20 => 0,
+            b if b <= 8 << 20 => 1,
+            b if b <= 64 << 20 => 2,
+            b if b <= 256 << 20 => 3,
+            _ => 4,
+        };
+        by_size[k][0] += v[1];
+        by_size[k][1] += v[2];
+    }
+    let top: Vec<String> = all
+        .iter()
+        .take(12)
+        .map(|((at, bytes), v)| {
+            format!(
+                "{at:#x}+{:.1} MB {:.1}x {:.0} pieces {:.1} changed",
+                *bytes as f64 / 1048576.0,
+                v[0] as f64 / frames,
+                v[1] as f64 / frames,
+                v[2] as f64 / frames
+            )
+        })
+        .collect();
+    let sizes: Vec<String> = ["to 1 MB", "to 8 MB", "to 64 MB", "to 256 MB", "larger"]
+        .iter()
+        .zip(by_size)
+        .map(|(name, [p, c])| format!("{name} {:.0} pieces ({:.1} changed)", p as f64 / frames, c as f64 / frames))
+        .collect();
+    tracing::info!(
+        "the compare per frame by range as declared: {} ranges, {:.0} compares, {:.0} pieces, {:.1} found changed; by the range's size: {}; \
+         the most pieces: {}",
+        all.len(),
+        sum[0] as f64 / frames,
+        sum[1] as f64 / frames,
+        sum[2] as f64 / frames,
+        sizes.join(", "),
+        top.join("; ")
+    );
 }
 
 impl CardPlan {
@@ -3056,7 +3149,33 @@ impl CardPlan {
 /// (avatarmanz#20, where this comes from, gave each list chunks of its own,
 /// kept until the list's reset: with the ~1,200 host lists alive here that
 /// made ~22 GB in a minute and removed the device, "Kernel memory failure".)
-static MESH_SHARED: [Mutex<Option<(ID3D12Resource, u64)>>; 2] = [const { Mutex::new(None) }; 2];
+/// Two sets of them: held mesh runs take turns between them with
+/// `crate::mesh_indirect::flip_on` ([`MeshBack`]); everything else uses the
+/// first.
+static MESH_SHARED: [[Mutex<Option<(ID3D12Resource, u64)>>; 2]; 2] = [const { [const { Mutex::new(None) }; 2] }; 2];
+
+/// The buffers of a set of the shared indirect mesh memory a held run left
+/// in their read states ([`HostList::mesh_back_take`]): the set, the data
+/// buffer (non-pixel shader resource and index buffer) and, if the run had
+/// records, the commands buffer (indirect argument).
+pub(crate) struct MeshBack {
+    pub(crate) set: usize,
+    pub(crate) data: ID3D12Resource,
+    pub(crate) commands: Option<ID3D12Resource>,
+}
+
+impl MeshBack {
+    /// The transitions that move them back to unordered access.
+    pub(crate) fn barriers(&self) -> Vec<D3D12_RESOURCE_BARRIER> {
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        let mut all = vec![transition(&self.data, read, uav)];
+        if let Some(commands) = &self.commands {
+            all.push(transition(commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, uav));
+        }
+        all
+    }
+}
 
 /// The mesh fallback's buffer for direct dispatches ([`HostList::mesh_out`]),
 /// shared by the lists the same way, and its size. Each list had one of its
@@ -3658,6 +3777,23 @@ fn flying() -> bool {
     let line = line();
     // (With the relay: also while flights are being landed.)
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
+}
+
+/// Diagnostics, a measure only (`VICTORY_READ_STALE=1`): a submission that
+/// reads on the CPU title memory flights in the air may write (`WHY_READ`:
+/// fills of upload memory, buffer copies, textures, what a copy at its place
+/// writes) goes on without waiting for them, and reads the bytes as they are
+/// (constants of a frame or two before, now and then). How much these waits
+/// cost: on 2026-12-18 at the cut, ~0.15 a frame of ~50 ms each, the card
+/// drained (run fill0-cut-k).
+fn read_stale() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_READ_STALE"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -4725,6 +4861,8 @@ pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
+mod hot;
+mod fresh;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
@@ -5223,6 +5361,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 mesh_out: Mutex::default(),
+                mesh_back: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -5269,6 +5408,7 @@ impl Host {
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
         CARD_IDLE.store(false, Ordering::Relaxed);
+        CARD_IDLE_SINCE.store(0, Ordering::Relaxed);
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         if let Some((since, worked_then, presented_then)) = state.1.take() {
@@ -5418,7 +5558,11 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+            let (sync, fresh) = match fresh::take(false) {
+                Some(p) => (Some(p), true),
+                None => (work.sync.pop().or_else(|| self.make_prelude()), false),
+            };
+            let Some(sync) = sync else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
@@ -5428,7 +5572,9 @@ impl Host {
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
-                    allocator.Reset()?;
+                    if !fresh {
+                        allocator.Reset()?;
+                    }
                     list.Reset(allocator, None)?;
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
@@ -5528,6 +5674,14 @@ impl Host {
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // A copy whose large range is compared in parts:
+                        // what its latest compare did not look at is left
+                        // to the next one (`hot::split`).
+                        let runs = if !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) && hot::tracked(shadow) {
+                            runs.into_iter().flat_map(|run| hot::split(shadow, run)).collect()
+                        } else {
+                            runs
+                        };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -5573,17 +5727,23 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
-                    span,
-                    at,
-                    compared,
-                    picked: false,
-                });
-                if compared {
-                    at += span.pieces;
+                // A large range: its pieces changed lately and a turn of
+                // the others (`hot`).
+                let parts = if twin { hot::parts(shadow, span) } else { vec![(span, None)] };
+                for (span, part) in parts {
+                    let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                    plan.ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (from, to),
+                        span,
+                        at,
+                        compared,
+                        picked: false,
+                        part,
+                    });
+                    if compared {
+                        at += span.pieces;
+                    }
                 }
             }
         }
@@ -5600,13 +5760,18 @@ impl Host {
                     at,
                     compared: true,
                     picked: true,
+                    part: None,
                 });
                 at += span.pieces;
             }
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+            let (check, fresh) = match fresh::take(true) {
+                Some(p) => (Some(p), true),
+                None => (work.check.pop().or_else(|| self.make_prelude()), false),
+            };
+            let Some(check) = check else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -5615,7 +5780,9 @@ impl Host {
             // compare's own root signature.
             let recorded = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
+                    if !fresh {
+                        allocator.Reset()?;
+                    }
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -5627,6 +5794,9 @@ impl Host {
                             }),
                         },
                     }]);
+                    // (`VICTORY_RT_STAMPS=3`: the compare's passes timed.)
+                    #[cfg(feature = "diagnostics")]
+                    let (timed, mut passes) = (rtstamps::compare_start(list), 0u32);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -5640,7 +5810,13 @@ impl Host {
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            passes += 1;
+                        }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    rtstamps::prelude_end(list, timed, 5, passes);
                     list.Close()?;
                     list.cast()
                 })()
@@ -5685,6 +5861,10 @@ impl Host {
             return;
         };
         for (check, list) in plan.lists {
+            // Reset on a thread of ours, if on: the list comes back ready.
+            let Some(list) = fresh::give(check, list) else {
+                continue;
+            };
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
         work.out = work.out.saturating_sub(1);
@@ -5771,6 +5951,9 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.ranges.iter().for_each(|r| r.hot_found(differs));
+                #[cfg(feature = "diagnostics")]
+                note_compared(plan, differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -6168,6 +6351,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.ranges.iter().for_each(|r| r.hot_found(differs));
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -6676,7 +6860,9 @@ impl Host {
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
-            if relay_exact() && why == WHY_READ {
+            if why == WHY_READ && read_stale() {
+                // Not waited for: what the flights write is read as it is.
+            } else if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
@@ -7491,12 +7677,16 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.mesh_out_common();
+        self.mesh_back_now();
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
         // (`VICTORY_RT_STAMPS=3`: the list's last segment ends here.)
         #[cfg(feature = "diagnostics")]
-        rtstamps::boundary(&self.list);
+        {
+            rtstamps::boundary(&self.list);
+            rtstamps::drop_gap(&self.list);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7585,6 +7775,8 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (Moved back at the close; none left by a recording that broke.)
+        *self.mesh_back.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -7629,6 +7821,11 @@ impl HostList {
             }
             self.broken.store(true, Ordering::Relaxed);
             tracing::error!(error = %e, "a host command list whose Close had failed did not reset either; it stays left out (VICTORY_SURVIVE_BAD_LISTS)");
+        }
+        // (`VICTORY_RT_STAMPS=3`: the list's prologue, ours, starts here.)
+        #[cfg(feature = "diagnostics")]
+        if !self.broken.load(Ordering::Relaxed) {
+            rtstamps::list_opened(&self.list);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -8004,12 +8201,20 @@ impl HostList {
                 copying.insert(key, COPY_DEST);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let mut firsts: Vec<(u32, u32)> = Vec::new();
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
+            #[cfg(feature = "diagnostics")]
+            if real != *first {
+                firsts.push((real, *first));
+            }
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
+        #[cfg(feature = "diagnostics")]
+        rtstamps::prelude_states(&firsts);
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
@@ -8022,24 +8227,56 @@ impl HostList {
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
+        // (`VICTORY_RT_STAMPS=3`: each part of the prelude is timed apart,
+        // `rtstamps::prelude_start`; nothing is recorded otherwise.)
+        #[cfg(feature = "diagnostics")]
+        let (start, end) = (rtstamps::prelude_start, rtstamps::prelude_end);
+        #[cfg(not(feature = "diagnostics"))]
+        let (start, end) = (|_: &ID3D12GraphicsCommandList| None::<usize>, |_: &ID3D12GraphicsCommandList, _: Option<usize>, _: usize, _: u32| ());
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
+                let whole = start(list);
+                if !aliasing.is_empty() || !to_copy.is_empty() {
+                    let part = start(list);
+                    if !aliasing.is_empty() {
+                        list.ResourceBarrier(&aliasing);
+                    }
+                    if !to_copy.is_empty() {
+                        list.ResourceBarrier(&to_copy);
+                    }
+                    end(list, part, 1, (aliasing.len() + to_copy.len()) as u32);
                 }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
+                if !syncs.is_empty() {
+                    let part = start(list);
+                    for (depth, twin, colour) in &syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                    end(list, part, 2, syncs.len() as u32);
                 }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(self, list);
+                if !uploads.is_empty() {
+                    let part = start(list);
+                    for (upload, _) in uploads {
+                        upload.record(self, list);
+                    }
+                    end(list, part, 3, uploads.len() as u32);
                 }
                 if !barriers.is_empty() {
+                    let part = start(list);
                     list.ResourceBarrier(&barriers);
+                    end(list, part, 4, barriers.len() as u32);
                 }
+                #[cfg(feature = "diagnostics")]
+                if rtstamps::prelude_drain() {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                        },
+                    }]);
+                }
+                end(list, whole, 0, 1);
                 list.Close()
             })
         };
@@ -8391,7 +8628,10 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                // A held mesh call's program whose groups did not fit its
+                // slice: its later calls run alone, with all the room.
+                crate::mesh_indirect::too_big(words.add(5).read_volatile());
+                for k in 0..6 {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -8426,7 +8666,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16, 20].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -8467,7 +8707,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 20);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -8511,13 +8751,19 @@ impl HostList {
     /// kept until the card is done with it, `retire_resource`). The list keeps
     /// the buffer it was given.
     pub(crate) fn mesh_scratch(&self, pool: ScratchPool, len: u64) -> Option<ScratchRegion> {
+        self.mesh_scratch_in(0, pool, len)
+    }
+
+    /// [`HostList::mesh_scratch`] from set `set` (0 or 1) of the shared
+    /// memory ([`MESH_SHARED`]).
+    pub(crate) fn mesh_scratch_in(&self, set: usize, pool: ScratchPool, len: u64) -> Option<ScratchRegion> {
         let len = len.max(16).next_multiple_of(256);
-        let mut shared = MESH_SHARED[pool as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let mut shared = MESH_SHARED[set & 1][pool as usize].lock().unwrap_or_else(|e| e.into_inner());
         if shared.as_ref().is_none_or(|(_, size)| *size < len) {
             let size = len.next_power_of_two().max(1 << 20);
             let buffer = host()?.uav_buffer(size)?;
-            name(&buffer, || format!("indirect mesh {pool:?}, shared by the lists ({size:#x})"));
-            tracing::info!(?pool, size, "indirect mesh memory shared by the lists made");
+            name(&buffer, || format!("indirect mesh {pool:?} {set}, shared by the lists ({size:#x})"));
+            tracing::info!(?pool, set, size, "indirect mesh memory shared by the lists made");
             if let Some((old, _)) = shared.replace((buffer, size)) {
                 retire_resource(old);
             }
@@ -8531,6 +8777,39 @@ impl HostList {
     /// it back to UNORDERED_ACCESS, a transition that waits for its reads).
     /// Nothing to do with one shared region; kept as the call site's mark.
     pub(crate) fn mesh_scratch_recycle(&self) {}
+
+    /// The set of shared indirect mesh memory the last held run left in its
+    /// read states, if any ([`MeshBack`]).
+    pub(crate) fn mesh_back_set(&self) -> Option<usize> {
+        self.mesh_back.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.set)
+    }
+
+    /// Takes the buffers the last held run left in their read states: the
+    /// caller moves them back to unordered access in its next barrier.
+    pub(crate) fn mesh_back_take(&self) -> Option<MeshBack> {
+        self.mesh_back.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// A held run leaves `back` in its read states (none may be left
+    /// already).
+    pub(crate) fn mesh_back_leave(&self, back: MeshBack) {
+        let old = self.mesh_back.lock().unwrap_or_else(|e| e.into_inner()).replace(back);
+        if let Some(old) = old {
+            // (Not expected: moved back here rather than left behind.)
+            // SAFETY: an open list and live buffers the list holds.
+            unsafe { self.list.ResourceBarrier(&old.barriers()) };
+        }
+    }
+
+    /// Moves back to unordered access what the last held run left in its
+    /// read states: before anything else uses the shared memory, and before
+    /// the list closes (every buffer of it ends the list there, as before).
+    pub(crate) fn mesh_back_now(&self) {
+        if let Some(back) = self.mesh_back_take() {
+            // SAFETY: an open list and live buffers the list holds.
+            unsafe { self.list.ResourceBarrier(&back.barriers()) };
+        }
+    }
 
     /// [`HostList::mesh_out`]: a device-local buffer of at least `size` bytes
     /// and the state the list has it in at this point: common at its first
@@ -8958,6 +9237,16 @@ impl std::hash::Hasher for AddressHash {
 #[cfg(feature = "diagnostics")]
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Of [`SPLIT`], the nanoseconds each part ran while the card had nothing
+/// of ours queued ([`CARD_IDLE_SINCE`]): which parts of the preparing the
+/// card stands behind (2026-12-18: 5-9 ms a frame at the cut).
+#[cfg(feature = "diagnostics")]
+static SPLIT_IDLE: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// Since when (microseconds of [`now_us`], plus one) the card has had nothing
+/// of ours queued; 0 while it has.
+static CARD_IDLE_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
 #[cfg(feature = "diagnostics")]
@@ -8981,7 +9270,14 @@ impl Split {
     /// What came since the last part was part `i`.
     fn part(&self, i: usize) {
         let now = std::time::Instant::now();
-        SPLIT[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+        let took = (now - self.0.replace(now)).as_nanos() as u64;
+        SPLIT[i].fetch_add(took, Ordering::Relaxed);
+        // The part of it the card stood idle through.
+        let since = CARD_IDLE_SINCE.load(Ordering::Relaxed);
+        if since != 0 {
+            let idle = (now_us() + 1).saturating_sub(since).saturating_mul(1000);
+            SPLIT_IDLE[i].fetch_add(took.min(idle), Ordering::Relaxed);
+        }
     }
 }
 
@@ -8992,6 +9288,7 @@ fn split_line(frames: f64) {
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
+    crate::watch::ranges_line(frames);
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
@@ -9026,6 +9323,23 @@ fn split_line(frames: f64) {
         e[0],
         e[1] / 1e3,
     );
+    let idle: Vec<f64> = SPLIT_IDLE.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+    tracing::info!(
+        "of that, while the card had nothing of ours queued: {:.1} ms asking the write watch, {:.1} the title's bytes under \
+         flights' writes, {:.1} the lists' steps, {:.1} snapshots, {:.1} copies in the card's memory, {:.1} sending the lists, \
+         {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records, {:.1} waiting for them at \
+         the end",
+        idle[0],
+        idle[1],
+        idle[2],
+        idle[3],
+        idle[4],
+        idle[5],
+        idle[12],
+        idle[13],
+        idle[14],
+        idle[15],
+    );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused, {:.2} ms of it); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -9059,6 +9373,20 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    let l: Vec<u64> = crate::draw::HEAP_LOOK.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    if l[5] > 0 {
+        let passes = l[5] as f64;
+        tracing::info!(
+            "the heap's views looked at, per pass: {:.2} ms listing the slots, {:.2} looking on the threads, {:.2} keeping \
+             their ranges; {:.0} slots, {:.0} of them written since the last pass; {:.2} passes a frame",
+            l[0] as f64 / 1e6 / passes,
+            l[1] as f64 / 1e6 / passes,
+            l[2] as f64 / 1e6 / passes,
+            l[3] as f64 / passes,
+            l[4] as f64 / passes,
+            passes / frames,
+        );
+    }
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
@@ -10719,6 +11047,9 @@ impl Meter {
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);
+            #[cfg(feature = "diagnostics")]
+            compared_line(frames);
+            hot::line(frames);
             {
                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;

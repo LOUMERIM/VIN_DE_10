@@ -272,7 +272,7 @@ pub fn gcn_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_GCN_FLOAT").ok();
-        parse_set(value.as_deref(), 0, (rdna::ALL & !rdna::FRACT) | rdna::PLAIN | rdna::NAN0)
+        parse_set(value.as_deref(), 0, (rdna::ALL & !rdna::FRACT) | rdna::PLAIN | rdna::NAN0 | rdna::TRIG)
     })
 }
 
@@ -303,6 +303,13 @@ pub mod rdna {
     /// the two heaviest compute programs, as many scalar ones more (AMD's compiler makes the
     /// test a class test and a scalar not), and no frame rate gained in the game.
     pub const NAN0: u32 = 32;
+    /// Not exact, never in [`ALL`], only with `VICTORY_GCN_FLOAT`: `v_sin_f32` and `v_cos_f32`
+    /// as the host's function of the angle with its whole turns taken off (exact) and scaled to
+    /// radians, without the two checks around it: a zero turned to -0 by the reduction is +0
+    /// here (the sine of -0 is +0), and the sine of a half turn and the cosine of a quarter turn
+    /// are the host's ~1e-7, not exactly 0. Five operations fewer a call: the console's single
+    /// instruction was ~10 here (`22f49712`, the world's heaviest pass, has 45 of them; 2026-12-18).
+    pub const TRIG: u32 = 64;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

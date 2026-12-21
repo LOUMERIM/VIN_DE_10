@@ -350,10 +350,34 @@ fn thread_count() -> usize {
     std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(half).clamp(1, 32)
 }
 
+/// The priority of the threads that translate (`VICTORY_THIN_PRIORITY`, -2 to 2; unset: normal, as before).
+/// They use ~3.5 of the PC's 12 logical processors (39,000 list calls a frame), and the title's own threads,
+/// which the frame's chain runs through, wait ~10 ms a frame woken for a processor (run tlscan-k, 2026-12-20):
+/// below normal lets those run first. Measured at -1 (runs tp1-k, tp1-k2, 2026-12-20): the title's waits on
+/// the write trackers' locks fell from 15-24 to 9-10 ms a frame, fps unchanged (13.65/13.95 against
+/// 14.00/13.77) with the card 88-92 % busy; left off until the card stops being the wall.
+#[cfg(windows)]
+fn thread_priority() -> Option<i32> {
+    static P: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let p = std::env::var("VICTORY_THIN_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map(|p| p.clamp(-2, 2));
+        if let Some(p) = p {
+            tracing::info!(priority = p, "threads that translate lists at their own priority (VICTORY_THIN_PRIORITY)");
+        }
+        p
+    })
+}
+
 fn start() {
     let threads = thread_count();
     for i in 0..threads {
         let worker = move || {
+            #[cfg(windows)]
+            if let Some(p) = thread_priority() {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), p) };
+            }
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {

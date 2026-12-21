@@ -1210,6 +1210,41 @@ fn v_sin_and_v_cos_f32_reduce_large_turns() {
     });
 }
 
+/// With [`super::rdna::TRIG`] the sine and cosine of turns lose only the
+/// checks for -0 and the exact zeros: large turns still reduce (within 1e-5)
+/// and the translation is smaller.
+#[test]
+fn trig_form_keeps_the_reduction_of_large_turns() {
+    let half_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    // (turns, sine, cosine)
+    let cases: &[(f32, f32, f32)] = &[
+        (0.25, 1.0, 0.0),
+        (255.25, 1.0, 0.0),
+        (-255.25, -1.0, 0.0),
+        (255.5, 0.0, -1.0),
+        (10_000.125, half_sqrt2, half_sqrt2),
+        (0.1, 0.587_785_25, 0.809_017),
+    ];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|&(x, _, _)| [x.to_bits(), 0, 0, 0]).collect();
+    for (opcode, cosine) in [(0x035, false), (0x036, true)] {
+        let full = build_valu_cs(&[vop1(opcode, 0, vgpr(1))]);
+        lower::TEST_RDNA.set(Some(super::rdna::TRIG));
+        let shader = build_valu_cs(&[vop1(opcode, 0, vgpr(1))]);
+        lower::TEST_RDNA.set(None);
+        assert!(shader.dxil.len() < full.dxil.len(), "cosine {cosine}: not smaller");
+        run_cases(&shader, &inputs, |backend, i, inp, got| {
+            let (_, s, c) = cases[i];
+            let want = if cosine { c } else { s };
+            let got = f32::from_bits(got);
+            assert!(
+                (got - want).abs() < 1e-5,
+                "{backend}: cosine {cosine} of {} turns = {got}, want {want}",
+                f32::from_bits(inp[0]),
+            );
+        });
+    }
+}
+
 #[test]
 fn v_cvt_u16_and_i16_f16_saturate() {
     // v_mov_b32 v0, 0; v_cvt_u16_f16 / v_cvt_i16_f16 v0, v1 (VOP1 0x052 / 0x053).

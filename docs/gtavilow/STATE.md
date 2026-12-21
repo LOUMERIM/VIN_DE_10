@@ -1,6 +1,6 @@
 # Estado atual
 
-_Atualizado em 2026-12-11 (as ideias do VODKA medidas: threads de lista em metade das CPUs, D-052)._
+_Atualizado em 2026-12-20, noite (D-071: escala 0,4 no perfil low, escolha do usuário; release v0.2.0 do VIN_DE_10)._
 
 **Branch de trabalho:** `fase/1-unificacao`. Build diag atual: o da ponta (item 69), tradutor versão 5, chave padrão aquecida em 08/12.
 **Fases:** 0 fechada (repo privado no ar: LOUMERIM/ViLowka) · 1 em boa parte feita · 2 com a telemetria pronta ·
@@ -463,6 +463,102 @@ _Atualizado em 2026-12-11 (as ideias do VODKA medidas: threads de lista em metad
     streaming (`VICTORY_TILE_HEAP_MB`); `lite`/`lobomfz` trazem cortes de CPU na thread que envia e na varredura.
 
 ## Próximo (nesta ordem)
+000000000000. **20/12, noite (3) (D-071).** A escala 0,4 entrou no perfil low (o usuário escolheu e pediu para não mexer
+   mais nisso). Release v0.2.0 do VIN_DE_10 com todo o trabalho até aqui (pedido do usuário).
+00000000000. **20/12, noite (2) (MEASUREMENTS 20/12 noite (2), D-070).** `VICTORY_GUARD_HOT` não muda nada (7 de ~290
+   blocos achados quentes); alargar a folga para 200 ms dobra as cópias para a placa e tira 11 % (desfeito).
+   `VICTORY_THIN_PRIORITY=-1`: as esperas do título nas travas caem 40 %, fps igual: fica desligada. A passada do heap
+   gasta ~17 de 23 ms olhando os slots nas 4 threads. **Com a placa 88–92 % ocupada de dia, cortes de CPU não aparecem
+   no fps:** a seguir, o trabalho da placa (item 10, o nosso ~4,8 ms) e as escolhas do usuário (escala 0,4, item 8).
+0000000000. **20/12, noite (MEASUREMENTS 20/12 noite, D-069).** As chamadas dos programas de mesh grandes voltam às
+   rodadas seguradas com uma fatia de 32 MiB (`VICTORY_MESH_BIG_SLICE_KB`): 0 chamadas sozinhas, os trechos da placa
+   52,3 ms por quadro contra 54,4, nenhum registro vazio, fps +1–2 % (ruído do dia). Enviado com o item 8 desligado.
+   **A seguir, pela segunda lista:** juntar os `VirtualProtect` dos guardas (22,7 ms de CPU por quadro), a prioridade das
+   threads de lista, a espera do Close pela passada do heap, a leitura de memória do título que espera a placa.
+000000000. **20/12, fim da tarde (MEASUREMENTS 20/12 fim da tarde, VISAO-GERAL "segunda rodada").** O teto da CPU subiu
+   para 14,86 fps de dia; a escala 0,4 dá +6 % (escolha do usuário); o item 8 (`VICTORY_MESH_FLIP`) ficou inconclusivo e
+   desligado (commit local). **A seguir, pela segunda lista:** juntar de novo os programas de mesh grandes com uma fatia do
+   tamanho deles (~4 ms de placa), juntar os `VirtualProtect` dos guardas (22,7 ms de CPU por quadro), a prioridade das
+   threads de lista, a espera do Close pela passada do heap, a leitura de memória do título que espera a placa.
+00000000. **20/12, tarde (MEASUREMENTS 20/12 tarde, D-068).** A passada de texturas percorre a fila em pedaços de 1 024
+   (`VICTORY_TEXTURE_SCAN`): as esperas pela trava dela −40 % na linha do tempo, a thread de envio espera os registros dos
+   heaps 4 ms por quadro em vez de 8; fps igual. **A placa espera a thread de envio só ~8 ms por quadro** (refreshes ~4,
+   cópias na placa ~1,6, registros ~1): de dia a placa trabalha ~72 ms por quadro e é ela o muro para os 20 fps (−30 %).
+   O write watch (6,5 ms por quadro na thread de envio) está no piso do kernel. **A seguir:** a placa (os grupos de mesh
+   6,4 ms + os draws deles 2,3 + as esperas entre grupos, item 8; o `22f49712` 6,1 ms com 113 VGPRs, 2 ondas; as sombras
+   das lâmpadas com 1 onda, item 7) e os cortes de imagem que o usuário escolher.
+0000000. **20/12, manhã (MEASUREMENTS 20/12 manhã, D-066, D-067).** Entraram o lock das guardas dividido no perfil low
+   (`VICTORY_PORT_GUARD=1`: as esperas por ele −80 %, refreshes −4 ms, fps igual com a placa 87–90 % ocupada de dia) e o
+   conserto do item 6 (`VICTORY_MESH_BIG`: nenhum registro de mesh vazio, o objeto volta; 115–150 chamadas por quadro
+   sozinhas, fps igual). A linha do tempo (`tl20-k`) mostrou a thread de envio esperando 8 ms por quadro pelos registros
+   dos heaps (a thread deles faz ~17 mil vistas por quadro de novo, 21,8 ms de CPU) e a CPU cheia (threads acordadas
+   esperando núcleo 11 ms por quadro; as que gravam as listas do título usam 2,4 núcleos). **A seguir:** os registros dos
+   heaps (por que fazer de novo cada vista: copiar uma vista já feita em vez de criar; as travas por slot), o custo das
+   gravações de lista (`bind_as`, `execute_indirect`, `end_mesh_run`), e a placa, que de dia já é muro também. O fps de
+   dia fica ~10 % abaixo do da madrugada: só partidas alternadas no mesmo lote comparam.
+000000. **19–20/12 (MEASUREMENTS 19/12, VISAO-GERAL "Diagnóstico geral").** O teto medido (`ceil-k`: a placa 69 % ocupada,
+   tudo no mínimo e os dois passes mais pesados fora) é **14,46 fps**: a thread de envio (~59–62 ms de trabalho por quadro)
+   é o muro; para 20 fps ela precisa cair ~30 % e a placa ~25 %. Feito (D-064): `VICTORY_HOT_COMPARE`, `VICTORY_FILL_TITLE=2`
+   e `VICTORY_KEEP_REFUSALS`; medidos e descartados: grupos de mesh maiores, `ASK_NORESET`, fill modo 1; o tradutor do
+   VODKA não traduz com menos instruções que o nosso (+0,6 % no modo exato). **Em medida:** `VICTORY_RESET_ASIDE=1`
+   (os allocators das nossas listas resetados fora da thread de envio) e `VICTORY_WAIT_RESIDENT=textures` (~3 100 esperas
+   por minuto de memória nova, ~5 ms por quadro). **A seguir:** a thread de envio pelo perfil `prof-now-k` (refreshes
+   16 %, write watch 16 %, o próprio `submit` 11 %, `stale_under_flights` 6 %); o registro de mesh descartado por quadro
+   (item 6 do diagnóstico); o padrão do identificador da thread do VODKA (`a25ed0e3`). Nada enviado ao `vilowka` (o fps
+   não mudou ainda).
+00000. **15/12, parado no limite semanal (74 % de 60 %).** O usuário dispensou sombras do cabelo, reflexos e dispersão
+   (MEASUREMENTS 15/12). Medido: cabelo + neblina fora +3 %, com os raios das sondas de tela também +5 a +11 %; a neblina
+   sai limpa, mas o cabelo fora deixa quadrados escuros nas costas. **Feito em 16/12 (D-058):** neblina + raios fora no
+   perfil low, o cabelo ligado; a captura `cap-low-k` sai limpa. **Também 16/12 (MEASUREMENTS 16/12):** com a neblina
+   fora o começo das listas foi a 0 ms (era deles, não nosso), os prelúdios custam 0,6 ms e as comparações 3,0 ms; **o
+   limite agora é a thread de envio** (~80 de ~90 ms ocupada; a placa parada ~12 ms atrás dela). Em 17/12 (D-059) o
+   `VICTORY_PORT_JOURNAL=1` foi ao perfil low: a espera pelos heaps de 6–8 para 2–3,5 ms, +1,3 %. **Feito em 17/12 à tarde
+   (D-060):** o perfil de amostras mostrou a thread de envio 16 % do tempo no heap do Windows (9,2 % esperando o lock); o
+   **mimalloc** como alocador do Rust deu **+11,3 %** no corte (13,64 contra 12,26 fps, alternados), e a placa parada atrás
+   da thread de envio caiu de 15,4 para 4,6 ms por quadro (ocupada ~94 %). **O limite volta a ser a placa** (54,5 ms de
+   trechos do jogo: o fallback de mesh 10,9, `22f49712` 6,1, `34fb51b8` 3,5). **Feito em 17–18/12 à noite (MEASUREMENTS
+   17/18/12):** com o usuário liberando cortes de imagem, medidos alternados no corte: escala 0,4 (o `VICTORY_RENDER_SCALE`
+   agora aceita de 0,33 a 1,0) +3,6 %, as configurações do título no mínimo +3,2 %, sombras distantes sem mesh +2,3 %,
+   os três juntos +3,8 %: **não se somam**, todos param em ~13,9 fps. A placa (~64–69 ms de trabalho por quadro) e a thread
+   de envio (~60 ms) estão quase empatadas, e cada uma espera a outra 5–8 ms por quadro; aliviar um lado só devolve o
+   limite ao outro. Nenhum corte entrou no perfil (o usuário quer ver a imagem antes; capturas a 0,5 e 0,4 mandadas em
+   18/12). **Feito em 18/12 de manhã (MEASUREMENTS 18/12):** a espera da thread de envio pela placa (~8 ms por quadro, um
+   fill do anel de constantes que esvazia a fila ~0,15 vez por quadro) tem teto zero: sem ela (`VICTORY_READ_STALE=1`, só
+   diagnóstico) o fps não muda; o `VICTORY_FILL_TITLE=2` só troca o motivo. **Feito em 18/12 à tarde (MEASUREMENTS
+   18/12 tarde; rumo do usuário: a placa, depois a thread de envio, até 20 fps; depois estabilizar, menos VRAM, FSR, 30
+   travados):** a fila de compute do jogo é 3,2–3,4 ms da placa (D-062: fica para depois); os grupos de mesh seguram as
+   trocas de stencil, topologia e índice (D-061: 238 → 107 grupos por quadro, −3 ms na placa, imagem igual, fps igual
+   porque a thread de envio passou a ser o limite); o "começo das listas" é a cauda do trabalho do jogo (os stamps são
+   escritos quando o processador de comandos chega a eles): o nosso na placa é ~6 ms; o build sem diagnóstico não ganha
+   (+1,4 %, ruído); o `VICTORY_ASK_EARLY` não tira trabalho da thread; o `VICTORY_SPLIT_SEND=3` não ganha. Em algumas
+   rodadas a cena muda depois de alguns minutos (draws ~1 050 para ~640, 16–17 fps): só comparar rodadas com os mesmos draws. À tarde a placa ficou ~10 % mais lenta por algo de
+   fora (o Parsec aberto?): só valem rodadas alternadas no mesmo período. **Próximo:** a thread de envio, pelo que deixa a
+   placa parada (8–11 ms por quadro): os passos das listas (refreshes) 3,7–5,3 ms, as cópias na memória da placa 1,8–2,6,
+   os registros dos heaps 1,3–2,5; depois o trabalho do próprio jogo na placa (~58 ms: grupos de mesh 6,4, `22f49712`
+   6,1, `34fb51b8` 3,5 e uma cauda longa; a tradução infla os registradores, itens 59–60). O preset do LMScenova espera um
+   save na rua (o usuário não tem um). **Feito em 18/12 à noite (o usuário: a tradução, depois os refreshes; MEASUREMENTS
+   18/12 noite):** o console só traz código de máquina (a parte DXIL é um toco), e a nossa tradução sai com 17–69 % mais
+   instruções que ele nos passes pesados; o seno e o cosseno eram ~10 instruções cada: `VICTORY_GCN_FLOAT=87` (D-063, bit
+   `TRIG`) tira o `22f49712` de 6,11 para 5,85 ms, imagem igual. O resto da sobra é miúdo (cubos, contas de endereço das
+   tabelas) ou do próprio GCN. **Próximo:** os refreshes da thread de envio (o write watch varre ~1,6 GB por quadro em 211
+   chamadas para achar 6,5 MB escritos; cada chamada custa 30–70 µs, então o ganho está em fazer menos rodadas). (O que segue é de 15/12, antes disso:) (2) o começo das listas: os 60
+   prelúdios por quadro (~10 ms sozinhos, `HostList::prelude`) batem com os 61,7 começos medidos; medir o prelúdio no
+   fluxo normal (stamps no começo e no fim dele) e ver que transições ele faz (descompressão?); (3) as comparações de
+   cópias na memória da placa, ~10 ms em 24 listas (`Timed::Compare`), onde correm e se dá para não comparar.
+   O "reflexos" de 3,5 ms (`34fb51b8`) é a resolução das sondas de tela: essencial (sem ele, tudo preto).
+0000. **Agora (15/12): o tempo da placa que não é do jogo** (VISAO-GERAL "Rumo aos 30 fps", MEASUREMENTS 14/15/12). No
+   corte a placa tem trabalho na fila ~97 % do quadro; ~63 ms são draws e dispatches do jogo, 3,7 ms vãos entre eles,
+   **14,4 ms o começo das 49,6 listas por quadro** e ~8 ms fim de lista e trocas de envio (stamps de `2cd2590c4`).
+   Feito (`seg-ops-k`): com as operações do jogo contadas (1,7 ms), **o nosso preparo no começo das ~62 listas é ~24 ms
+   por quadro (~26 % da placa)**. Próximo passo: separar nele cópias (bytes, quantas), transições e o resto, e então
+   juntar as cópias por envio ou levá-las a uma fila de cópia ao lado, sem copiar o que não mudou. (Falta marcar as
+   operações de `list/thin.rs`.) Os passos adiados (`Deferred::copies`) vão em listas próprias ("passos na placa",
+   0,63 ms), então não são eles. Hipóteses para o começo das ~62 listas (~0,39 ms cada), na ordem de testar:
+   (a) o preâmbulo e a espera que o driver da AMD põe em cada lista: medir com uma lista vazia de teste, e juntar
+   listas do jogo numa lista do host (há `list/thin.rs`); (b) as nossas transições de estado no começo (`list.transition`
+   e a reposição de estado em `State::replay`), com descompressão; (c) cópias pela fila gráfica, que na GCN vão pelo CP
+   DMA, lento, em vez da fila de cópia (SDMA), que corre ao lado. Contar, por lista, o que gravamos antes da primeira
+   coisa do jogo (barreiras, cópias, bytes) responde (b) e (c) sem rodada nova de stamps. Release v0.1.0 do VIN_DE_10 publicado (o zip falta anexar, pelo usuário).
 000. **Feito em 14/12: fontes de novo (VODKA v0.7.x e o `vodkardna`, FONTES) e a frente dos meshes.** Commits locais,
    sem push: `9536c64b4` (teste de profundidade antes do pixel shader, `VICTORY_EARLY_DEPTH`, ligado, neutro: D-056),
    `e97fda916` (`VICTORY_MESH_VS_PART`, busca por metades), `0c4f25267` (`VICTORY_SKIP_SHADOW_MESH`, sombras distantes do

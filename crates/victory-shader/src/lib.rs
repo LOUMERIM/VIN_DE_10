@@ -26,7 +26,9 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 5;
+/// 6 (2026-12-16): a wave32 pixel or vertex program's `v_mbcnt` of all lanes
+/// counts within its own 32 lanes on 64-lane host waves.
+pub const TRANSLATOR_VERSION: u32 = 6;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

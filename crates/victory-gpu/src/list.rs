@@ -158,7 +158,9 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// mesh dispatches open (`crate::draw::State::end_mesh_run`): those that
 /// only set a pipeline, root arguments or heaps, which each held call
 /// keeps a copy of, and mesh dispatches and indirect executions (which end
-/// it themselves when they cannot join it). Every other call ends the run
+/// it themselves when they cannot join it); with
+/// `crate::draw::run_keeps_state`, the topology, the stencil reference (each
+/// held call keeps it too) and the index buffer. Every other call ends the run
 /// first: what it records comes after the held calls, as the title
 /// ordered it.
 #[cfg(windows)]
@@ -1065,6 +1067,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     #[cfg(windows)]
     with_state_in_run(this, |host, state| {
         host.reset();
+        // (`VICTORY_RT_STAMPS=3`: the lists of the title's compute queues
+        // are timed apart too.)
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: the title passes one of our lists.
+        crate::host::rtstamps::title_kind(&host.list, unsafe { (*this.cast::<List>()).kind });
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
@@ -1252,6 +1259,10 @@ extern "system" fn copy_buffer_region(
 ) {
     #[cfg(windows)]
     end_mesh_run(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(list) = host_list(this) {
+        crate::host::rtstamps::title_op(&list.list);
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1286,6 +1297,10 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     end_mesh_run(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(list) = host_list(this) {
+        crate::host::rtstamps::title_op(&list.list);
+    }
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1378,6 +1393,10 @@ extern "system" fn copy_texture_region(
 ) {
     #[cfg(windows)]
     end_mesh_run(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(list) = host_list(this) {
+        crate::host::rtstamps::title_op(&list.list);
+    }
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1663,6 +1682,10 @@ extern "system" fn resolve(
 ) {
     #[cfg(windows)]
     end_mesh_run(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(list) = host_list(this) {
+        crate::host::rtstamps::title_op(&list.list);
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1741,6 +1764,10 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     end_mesh_run(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(list) = host_list(this) {
+        crate::host::rtstamps::title_op(&list.list);
+    }
     #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -1795,6 +1822,10 @@ extern "system" fn clear_dsv(
 ) {
     #[cfg(windows)]
     end_mesh_run(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(list) = host_list(this) {
+        crate::host::rtstamps::title_op(&list.list);
+    }
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -1836,6 +1867,10 @@ extern "system" fn clear_dsv(
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
     end_mesh_run(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(list) = host_list(this) {
+        crate::host::rtstamps::title_op(&list.list);
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1982,9 +2017,13 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.barriers(&[barrier]) };
-            // (`VICTORY_RT_STAMPS=3`: a segment of the card's time ends here.)
+            // (`VICTORY_RT_STAMPS=3`: a segment of the card's time ends here,
+            // and a gap of ours starts.)
             #[cfg(feature = "diagnostics")]
-            crate::host::rtstamps::boundary(&list.list);
+            {
+                crate::host::rtstamps::boundary(&list.list);
+                crate::host::rtstamps::gap_after_barrier(&list.list);
+            }
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2061,8 +2100,13 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
+    // The topology, the stencil reference and the index buffer keep a run of
+    // held mesh dispatches open (`crate::draw::run_keeps_state`): its draws
+    // set their own topology and index buffer, and each takes the stencil
+    // reference of its call.
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        let set = |list: &crate::host::HostList, s: &mut crate::draw::State| s.set_topology(list, topology);
+        if crate::draw::run_keeps_state() { with_state_in_run(this, set) } else { with_state(this, set) }
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2083,7 +2127,8 @@ mod state {
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        let set = |list: &crate::host::HostList, s: &mut crate::draw::State| s.set_stencil_ref(list, reference);
+        if crate::draw::run_keeps_state() { with_state_in_run(this, set) } else { with_state(this, set) }
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
@@ -2139,7 +2184,8 @@ mod state {
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        let set = |_: &crate::host::HostList, s: &mut crate::draw::State| s.set_index_buffer(unsafe { view.as_ref() });
+        if crate::draw::run_keeps_state() { with_state_in_run(this, set) } else { with_state(this, set) }
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2582,9 +2628,13 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
-        // (`VICTORY_RT_STAMPS=3`: a segment of the card's time ends here.)
+        // (`VICTORY_RT_STAMPS=3`: a segment of the card's time ends here,
+        // and a gap of ours starts.)
         #[cfg(feature = "diagnostics")]
-        crate::host::rtstamps::boundary(&list.list);
+        {
+            crate::host::rtstamps::boundary(&list.list);
+            crate::host::rtstamps::gap_after_barrier(&list.list);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count);

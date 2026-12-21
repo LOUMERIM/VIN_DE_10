@@ -447,6 +447,37 @@ struct HeldMesh {
     graphics: Vec<Root>,
     heaps: [usize; 2],
     groups: HeldGroups,
+    /// The stencil reference at the call: the run's draw sets it
+    /// ([`State::set_stencil_ref`] leaves the host list alone in a run).
+    stencil: Option<u32>,
+    /// A call of a program whose groups went past a slice once
+    /// (`crate::mesh_indirect::is_big`): its run gives every call
+    /// `crate::mesh_indirect::big_slice` instead.
+    big: bool,
+}
+
+/// Diagnostics, to price the parts of a held mesh run: bit 1 records each
+/// call's conversion pass twice, bit 2 adds a wait for all work before it
+/// at the end of every run (`VICTORY_MESH_TWICE`; 0 by default). What a run
+/// takes more than without is what one more conversion, or one more wait,
+/// costs.
+#[cfg(feature = "diagnostics")]
+fn mesh_twice() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| std::env::var("VICTORY_MESH_TWICE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Whether a run of held mesh dispatches stays open across the title's
+/// stencil reference, topology and index buffer (`VICTORY_MESH_RUN_KEEP`, on
+/// by default; `0`: they end it, as before 2026-12-18). Each held call keeps
+/// the stencil reference it was made with and its draw sets it; the run's
+/// draws set their own topology and index buffer and give the title's
+/// topology back after them. In the world the runs held ~15 calls, and 146 of
+/// the 238 a frame ended at a stencil reference, 19 at a topology and 12 at an
+/// index buffer (run seg-mim-k): three waits for the card each.
+pub(crate) fn run_keeps_state() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_RUN_KEEP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The groups of a held mesh dispatch.
@@ -698,6 +729,11 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// the spans and refreshes of their copies, the texture side.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Of "looking at slots", nanoseconds since the last frame line: the slots
+/// listed, looked at on the threads, their ranges kept; then the slots
+/// looked at, of them written since the last pass, and the passes.
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_LOOK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
@@ -998,6 +1034,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
+    #[cfg(feature = "diagnostics")]
+    let changed_count = changed.len() as u64;
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
         ranges.0.clear();
@@ -1013,6 +1051,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         changed
     };
     *passes += 1;
+    #[cfg(feature = "diagnostics")]
+    let listed = std::time::Instant::now();
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1068,6 +1108,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let _ = found[n].set(looked);
     });
+    #[cfg(feature = "diagnostics")]
+    let viewed = std::time::Instant::now();
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -1082,6 +1124,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    for (sum, n) in HEAP_LOOK.iter().zip([
+        (listed - started).as_nanos() as u64,
+        (viewed - listed).as_nanos() as u64,
+        (looked - viewed).as_nanos() as u64,
+        slots.len() as u64,
+        changed_count,
+        1,
+    ]) {
+        sum.fetch_add(n, Ordering::Relaxed);
+    }
     // Per host copy, the span its picked views cover.
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     let mut views = 0u32;
@@ -1368,7 +1421,11 @@ impl State {
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        // In a run of held mesh dispatches each held call keeps the reference
+        // it was made with, and the run's draws set it ([`run_keeps_state`]).
+        if self.mesh_run.is_empty() {
+            crate::draw::stencil_ref(list, reference);
+        }
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
@@ -3684,6 +3741,9 @@ impl State {
             once!(records, "an indirect mesh dispatch too large for the fallback");
             return false;
         };
+        // (What a held run left in its read states is moved back first: this
+        // uses the first set of the shared memory, which may be it.)
+        list.mesh_back_now();
         let (Some(data), Some(commands)) = (
             list.mesh_scratch(ScratchPool::Data, regions.bytes),
             list.mesh_scratch(ScratchPool::Commands, commands_len),
@@ -3730,7 +3790,7 @@ impl State {
             .flatten();
         // (Its groups noted in the list's budget words: the frame line's
         // "indirect mesh dispatches" counts them.)
-        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget());
+        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget(), 0);
         use crate::mesh_indirect::{Use, enhanced};
         if !enhanced(l, &[(&commands.buffer, Use::Written, Use::Arguments)]) {
             // SAFETY: as above.
@@ -3839,9 +3899,16 @@ impl State {
     ) -> Option<bool> {
         let (slice, calls) = crate::mesh_indirect::run()?;
         let capacity = crate::mesh_indirect::regions_in(&f.layout, slice).capacity;
+        let big = matches!(groups, HeldGroups::Record { .. }) && crate::mesh_indirect::is_big(self.pipeline);
+        // A big program's calls go in runs whose every call has the larger
+        // slice, fewer calls a run (`VICTORY_MESH_BIG_SLICE_KB`); with it 0,
+        // each runs alone.
+        let big_calls = crate::mesh_indirect::big_slice().map(|s| (crate::mesh_indirect::BIG_RUN_BYTES / s).max(1) as usize);
         let alone = if p.stages.first().is_none_or(|s| s.translated().stores) {
             Some(2)
-        } else if matches!(groups, HeldGroups::Direct(x) if x > capacity) {
+        } else if matches!(groups, HeldGroups::Direct(x) if x > capacity) || big && big_calls.is_none() {
+            // (A record's groups are known on the card only: its program's
+            // went past a slice once, `crate::mesh_indirect::too_big`.)
             Some(3)
         } else {
             None
@@ -3850,13 +3917,28 @@ impl State {
             crate::mesh_indirect::note_run(why, 1);
             return None;
         }
-        if self.mesh_run.len() >= calls {
+        // (A run with a big call in it holds at most `big_calls`.)
+        let most = match big_calls {
+            Some(n) if big || self.mesh_run.iter().any(|c| c.big) => n.min(calls),
+            _ => calls,
+        };
+        if self.mesh_run.len() >= most {
             self.end_mesh_run(list);
         }
         if let HeldGroups::Record { count, .. } = groups {
             crate::mesh_indirect::note(1, count.is_some());
         }
-        self.mesh_run.push(HeldMesh { pipeline: self.pipeline, graphics: self.graphics.clone(), heaps: self.heaps, groups });
+        if big {
+            crate::mesh_indirect::note_run(5, 1);
+        }
+        self.mesh_run.push(HeldMesh {
+            pipeline: self.pipeline,
+            graphics: self.graphics.clone(),
+            heaps: self.heaps,
+            groups,
+            stencil: self.stencil,
+            big,
+        });
         Some(true)
     }
 
@@ -3871,32 +3953,62 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
-        self.record_mesh_run(list);
+        // The host list has the stencil reference of the run's first call
+        // (one set in the run waited for its draws), or what the draws set.
+        let had = self.record_mesh_run(list);
+        // Later draws keep the title's stencil reference.
+        if self.stencil != had
+            && let Some(reference) = self.stencil
+        {
+            crate::draw::stencil_ref(list, reference);
+        }
         #[cfg(feature = "diagnostics")]
         crate::host::rtstamps::after(&list.list, stamp, crate::host::rtstamps::Kind::MeshRun, 1, "a held mesh run");
     }
 
-    /// [`State::end_mesh_run`]'s recording.
+    /// [`State::end_mesh_run`]'s recording: the stencil reference the host
+    /// list has after it.
     #[track_caller]
-    fn record_mesh_run(&mut self, list: &HostList) {
+    fn record_mesh_run(&mut self, list: &HostList) -> Option<u32> {
         use crate::host::{ScratchPool, transition};
-        use crate::mesh_indirect::{RUN_COMMANDS, Use, enhanced, regions_in};
+        use crate::mesh_indirect::{RUN_COMMANDS, Use, enhanced, enhanced_on, regions_in};
         if self.mesh_run.is_empty() {
-            return;
+            return self.stencil;
         }
         crate::mesh_indirect::note_end(std::panic::Location::caller());
         let run = std::mem::take(&mut self.mesh_run);
+        let first = run.first().and_then(|c| c.stencil);
         let n = run.len() as u64;
         let Some((slice, _)) = crate::mesh_indirect::run() else {
-            return;
+            return first;
+        };
+        // A run with a big program's call in it: every call the larger
+        // slice ([`State::mesh_run_call`] held at most so many of them).
+        let slice = match crate::mesh_indirect::big_slice() {
+            Some(big) if run.iter().any(|c| c.big) => big.max(slice),
+            _ => slice,
         };
         crate::mesh_indirect::note_run(0, n);
+        // Runs take turns between two sets of the shared memory: this one
+        // takes the set the last run did not leave in its read states, and
+        // moves that run's buffers back in its own first barrier
+        // ([`crate::mesh_indirect::flip_on`]).
+        // Only runs of up to 32 MiB: the second set is no bigger, where the
+        // first grows to the largest run (256 MiB; most runs have one or
+        // two calls of 4 MiB). A larger run moves the last one's buffers
+        // back first, in a barrier of their own, and uses the first set.
+        const FLIP_MOST: u64 = 32 << 20;
+        let flip = crate::mesh_indirect::flip_on() && !enhanced_on() && slice * n <= FLIP_MOST;
+        if !flip {
+            list.mesh_back_now();
+        }
+        let set = if flip { list.mesh_back_set().map_or(0, |s| 1 - s) } else { 0 };
         let (Some(data), Some(commands)) = (
-            list.mesh_scratch(ScratchPool::Data, slice * n),
-            list.mesh_scratch(ScratchPool::Commands, RUN_COMMANDS * n),
+            list.mesh_scratch_in(set, ScratchPool::Data, slice * n),
+            list.mesh_scratch_in(set, ScratchPool::Commands, RUN_COMMANDS * n),
         ) else {
             DROPPED.fetch_add(n, Ordering::Relaxed);
-            return;
+            return first;
         };
         list.keep(&data.buffer);
         list.keep(&commands.buffer);
@@ -3920,7 +4032,7 @@ impl State {
             let Some(convert) = crate::mesh_indirect::convert() else {
                 once!("held indirect mesh dispatches dropped: no conversion pass");
                 DROPPED.fetch_add(n, Ordering::Relaxed);
-                return;
+                return first;
             };
             let notes = list.budget();
             for (k, c) in run.iter().enumerate() {
@@ -3933,11 +4045,23 @@ impl State {
                 let regions = regions_in(&f.layout, slice);
                 let at = base + k as u64 * slice;
                 let plan = crate::mesh_indirect::plan((1, stride, count.is_some()), &f.layout, &regions, f.expanded, at, 256);
-                crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu + k as u64 * RUN_COMMANDS, notes);
+                let program = crate::mesh_indirect::tag(c.pipeline);
+                crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu + k as u64 * RUN_COMMANDS, notes, program);
+                // (Diagnostics: each conversion twice, which costs what one
+                // more of them costs: `VICTORY_MESH_TWICE` bit 1.)
+                #[cfg(feature = "diagnostics")]
+                if mesh_twice() & 1 != 0 {
+                    crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu + k as u64 * RUN_COMMANDS, notes, program);
+                }
             }
             if !enhanced(l, &[(&commands.buffer, Use::Written, Use::Arguments)]) {
-                // SAFETY: an open list and a live buffer the list holds.
-                unsafe { l.ResourceBarrier(&[transition(&commands.buffer, uav, argument)]) };
+                let mut barriers = vec![transition(&commands.buffer, uav, argument)];
+                // (And the last run's buffers back, in the same wait.)
+                if flip && let Some(back) = list.mesh_back_take() {
+                    barriers.extend(back.barriers());
+                }
+                // SAFETY: an open list and live buffers the list holds.
+                unsafe { l.ResourceBarrier(&barriers) };
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -3957,6 +4081,10 @@ impl State {
                 continue;
             }
             let regions = regions_in(&f.layout, slice);
+            crate::mesh_indirect::note_output(
+                f.layout.bytes(1).iter().sum(),
+                if let HeldGroups::Direct(x) = c.groups { Some(x) } else { None },
+            );
             let at = base + k as u64 * slice;
             // SAFETY: an open list with the compute pass bound; the commands
             // are readable as arguments, the output writable.
@@ -3985,10 +4113,18 @@ impl State {
             computed[k] = true;
         }
         if !enhanced(l, &[(&data.buffer, Use::Written, Use::Read)]) {
+            let mut barriers = vec![transition(&data.buffer, uav, read)];
+            // (The last run's buffers back, if the conversions' barrier did
+            // not take them.)
+            if flip && let Some(back) = list.mesh_back_take() {
+                barriers.extend(back.barriers());
+            }
             // SAFETY: as above.
-            unsafe { l.ResourceBarrier(&[transition(&data.buffer, uav, read)]) };
+            unsafe { l.ResourceBarrier(&barriers) };
         }
-        // The draws, with the fallback vertex shader's pipeline, in order.
+        // The draws, with the fallback vertex shader's pipeline, in order,
+        // each with the stencil reference of its call.
+        let mut stencil = first;
         for (k, c) in run.iter().enumerate() {
             let Some((p, f)) = fallback(c).filter(|_| computed[k]) else {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3999,6 +4135,12 @@ impl State {
             if !self.bind_fallback_draw(list, p) {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+            if c.stencil != stencil
+                && let Some(reference) = c.stencil
+            {
+                crate::draw::stencil_ref(list, reference);
+                stencil = c.stencil;
             }
             let regions = regions_in(&f.layout, slice);
             let at = base + k as u64 * slice;
@@ -4045,8 +4187,16 @@ impl State {
         (self.pipeline, self.graphics, self.heaps) = now;
         // Later draws keep the title's topology.
         self.set_topology(list, self.topology);
-        // Both buffers back for the next run, in one barrier.
-        let moved = if records {
+        // Both buffers back for the next run, in one barrier; or, taking
+        // turns, in the next run's first barrier.
+        let moved = if flip {
+            list.mesh_back_leave(crate::host::MeshBack {
+                set,
+                data: data.buffer.clone(),
+                commands: records.then(|| commands.buffer.clone()),
+            });
+            true
+        } else if records {
             enhanced(l, &[(&data.buffer, Use::Read, Use::Written), (&commands.buffer, Use::Arguments, Use::Written)])
         } else {
             enhanced(l, &[(&data.buffer, Use::Read, Use::Written)])
@@ -4062,6 +4212,22 @@ impl State {
                 }
             }
         }
+        // (Diagnostics: one more wait for the work before it, which costs
+        // what a run's own waits cost each: `VICTORY_MESH_TWICE` bit 2.)
+        #[cfg(feature = "diagnostics")]
+        if mesh_twice() & 2 != 0 {
+            // SAFETY: an open list.
+            unsafe {
+                l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                    },
+                }]);
+            }
+        }
+        stencil
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh

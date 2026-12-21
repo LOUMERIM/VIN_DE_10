@@ -1,6 +1,6 @@
 # Fontes externas: onde procurar e o que já se achou
 
-_Atualizado em 2026-12-14._ **Em 03/12 o GitHub tirou do ar por DMCA o `nvidia` (trustno1-coder), o `dexnom`, o
+_Atualizado em 2026-12-19._ **Em 03/12 o GitHub tirou do ar por DMCA o `nvidia` (trustno1-coder), o `dexnom`, o
 `rx580` e o `razda`; o `vktory` sumiu. Em 05/12 também não existem mais o `jaxe`, o `eikkapine` (victory-amd) e o
 `foxhound`.** As refs locais desses remotos ficam (um fetch que falha não as apaga); o
 `nvidia` segue no Forgejo (remoto `nvfj`). O nosso `vilowka` também está no GitHub. Guia para achar correções nos outros forks do VIctory sem reler tudo.
@@ -13,6 +13,8 @@ dela se comparam direto com os nossos.
 |---|---|---|---|---|
 | `avatarmanz` | gf.openbay.app/avatarmanz/VIctory-7900XTX | nossa base (RX 7900 XTX) | 166 issues, 305 PRs | é a base |
 | `belobug` | gf.openbay.app/Belobug/VIctory-Belobug-AMD | RX 9070 XT; já contido na base | 191 issues, 475 PRs | contido |
+| `pengvin` | iris.radicle.network, `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b` (PengVIn) | Linux só, Vulkan próprio (`pengvin-vk`), RDNA 2–4; patches da comunidade em `refs/rad/pengvin/<nó>/refs/heads/patches/*` | 56 issues, 81 patches (Radicle) | nenhuma (25 commits) |
+| `bogdyrad` | iris.radicle.network, `rad:zAcnoYcDAjaT2pVwiEwrtdHZ2DRk` (victory-bogdy-engine) | o motor do VIctory Bogdy V2.7.0 aberto (sobre o VODKA); exige SM 6.6, enhanced barriers e mesh shaders | nenhum | nenhuma (1 commit) |
 | `dexnom` | github.com/DexNom/VIctory | fork do `Marvisak/VIctory` (o original), "DexNom RayTime": RT e FSR 4.1.2 em Radeon | só PRs (178; issues desligadas) | `ffe310eb`; 132 commits deles não estão aqui (por patch-id) |
 | (zip, sem remoto) | github.com/ProjectLeonida/mandy | continuação do Leonida; `d3d12/` é um VIctory renomeado (`LEONIDA_*`, `leonida-gpu`), da linhagem avatarmanz 7900XTX. Exige mesh shaders, foco em NVIDIA. `d3d12/docs/findings.md` traz A/B medidos de cada switch | issue #2578: GTX 1660 SUPER 6 GB, 24 GB, 6 fps no mundo | zip de `main` (árvore `adfb3821`, 2026-11-28) extraído em `D:\gtavilow-data\mandy`, fora do repo |
 | `nvidia` | github.com/trustno1-coder/VIctory-NVIDIA | junta muitos forks; afinado para RTX (DLSS, frame gen, menu F1); o mais ativo | 814 abertos (~600 PRs) | `0a435665` (= 7900XTX `0a43566`); 625 commits deles não estão aqui |
@@ -29,6 +31,47 @@ dela se comparam direto com os nossos.
 
 **Fora do ar desde 07/12** (as cópias locais ficam): `dexnom`, `nvidia`, `razda` e `rx580` respondem 403; `eikkapine`,
 `jaxe` e `vktory` não existem mais. O `nvfj` (espelho do `nvidia`) segue de pé.
+
+**Revisão de 2026-12-16.** Um novo aviso de DMCA da Take-Two (github/dmca `2026/12/2026-12-15-take-two.md`) tirou do
+ar `larp` (larpcity, "1600+ forks"), `larpamd`, `larpcity`, `bogdy`, `revrdna3`, `reterry`, `lobomfz`, `foxhound` e
+`carl`, pedindo também "todos os forks associados"; a base é a recompilação dos binários do console ("recompile these
+leaked console binaries"), com 17 U.S.C. 106 e 1201. Não cita o `vilowka`, o VIN_DE_10, o `vodka` nem o `vodkardna`;
+os nossos dois seguem de pé (16/12). `minixs` também sumiu. As refs locais ficam.
+Novos remotos: `bogdymirror` (git.gtahub.st/github/ByBogdy--victory-bogdy, o `bogdy` depois do DMCA; +3 commits em
+`main`, de docs) e `lmscenova` (github.com/mateuspserra/LMScenova-Larp: o `larp` na **RX 580** por **vkd3d-proton**,
+D3D12 sobre Vulkan, porque no Vulkan o driver da AMD dá à Polaris baricêntricas, sync2 e o SM 6.6 do vkd3d; o
+vkd3d-proton 3.2 remendado para rodar sem `VK_KHR_maintenance5/6`, e um segundo tentar de pipelines com CBV como
+storage buffer. 9–18 fps conforme o lugar, 10–11 na cidade, com o preset leve; trava às vezes com a VRAM cheia entre 6
+e 13 min. O repositório só tem o README e o CHANGELOG: o código vem no zip do release, pasta `codigo`). **Candidato
+grande**: rodar o nosso por cima do vkd3d-proton remendado mudaria as barreiras e as descompressões (o tempo entre
+listas) e abriria o SM 6.6; precisa do zip, que o usuário baixa.
+**Lido em 17/12** (zip 1.2.0 que o usuário baixou, extraído em `D:\gtavilow-data\lmscenova-1.2.0`; só o código lido,
+nada dele executado): `codigo\larp-rx580.patch` sobre o `larp` `1c9c236d` (ramo `amd-v1.2.4`, que temos nas refs
+locais `larp/release/amd-v1.2.4`), 35 arquivos, +3 685 linhas: mesh como compute que grava num bloco e um vertex shader
+que puxa dele (`mesh_pull.rs`, o mesmo desenho do nosso fallback), lotes de mesh com uma barreira, wave32 em ondas de
+64, luz ambiente substituta (`ambient.rs`), FSR sem a extensão da AMD, tetos de indiretos, espera curta por pipelines;
+e o preset do jogo: Series S, distância de detalhe 0,5, grama 0,25, corte de objetos pequenos 4. `codigo\vkd3d-proton-
+rx580.patch` (v3.2, 5 arquivos): um shim que leva as flags de 64 bits do `maintenance5/6` para os campos antigos e um
+segundo tentar de pipelines com CBV como storage buffer. **Conclusão:** nada de método que nos falte; a base deles é um
+retrato de um `larp` derrubado, com problemas conhecidos (a placa trava aos 6–13 min, tela branca no começo). O que
+vale trazer é o preset: temos os mesmos ajustes (`VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`), medidos só na cela,
+onde o LOD não decide nada (MEASUREMENTS 10/12): falta uma cena de rua. A rota do Vulkan fica como experimento: o nosso
+limite agora é a CPU da thread de envio, que o vkd3d não alivia.
+`vodka` +36 (v0.7.4–v0.7.6: `7e1129419` barreiras de cópia com escopo em vez de `SYNC_ALL`, barreiras aprimoradas;
+CPU e launcher). `vodkardna` +45 (v1.4.1, v1.4.2-pre.1): **`c5b65d785` (#141) portado em 16/12**, o `v_mbcnt` de todas
+as lanes de um programa wave32 em ondas de 64 (faixas nas janelas); também `384520578` (constant buffers em slabs da
+placa), `c2a7c40de` (`LARP_JOIN_EDGES`), `5db08082f`/`44bcbcb69` (paginação de VRAM).
+
+**Revisão de 2026-12-19** (fetch de todos os remotos): só mudaram `vodka` (+204, v0.7.8 a v0.8.1, `da4549a76`),
+`vodkardna` (+162 em `main` até `01b177290`, e ramos novos) e o `nomesh` (`cgz12345/larp-nomesh-patch`, o "Legacy" para
+placas sem mesh: `vodka-dev` `2ccbda93f`). `avatarmanz` e `belobug` deram 502; os removidos por DMCA seguem fora. **Nada
+para portar agora:** o passe "plain-branch" da AMD (`6c8043067`) contorna um erro de compilação do RDNA, não ganha tempo;
+o `sink_and_rematerialize` do otimizador do VODKA (19 mil linhas contra as nossas 2,5 mil) é afinado para NVIDIA, e mexer
+em registradores pelo DXIL já não rendeu aqui (D-051); as caudas de laço duplicadas (`a51319e94`, `LARP_LOOP_TAILS`)
+corrigem a estruturação do RDNA. As travas de ajustes do título do `vodkardna` (`c36dd0f93`: tesselação das árvores
+desligada) já temos (`VICTORY_TREE_TESS` e os outros de `victory-loader/src/engine.rs`, medidos em 17/12). O ajuste de
+float da GCN do Legacy (`LARP_GCN_FLOAT`) é o nosso `VICTORY_GCN_FLOAT`. Na lista de problemas do Legacy a RX 580 anda a
+~5 fps (#201).
 
 Citados por eles e ainda não baixados: `Marvisak/VIctory` (o original), `fxceless/victory-fork` (vários PRs
 de memória, por exemplo #771 e #777), `yoraudev/VIctory` branch `gpu/mesh-emulation` (`d62ba28`, emulação de
@@ -586,7 +629,9 @@ cherry-pick. Em ordem do que esperamos ganhar no PC do projeto e do custo:
    (v0.4.0). **Todas as nossas medidas e o `play.ps1` usam `target\diag`, sem LTO e com 16 codegen-units** (o perfil
    `release` tem LTO "thin" e 1 unidade e nunca foi medido; o Belobug PR 649, "AVX2 codegen e fat LTO", estava em
    UPSTREAM.md como "avaliar"). O Zen 2 tem AVX2. Não pede código: só builds e rodadas. **Medido em 11/12:** `release`
-   +0,7 %, LTO "fat" + `x86-64-v3` +1,3 %, ruído (D-052): aqui a CPU do nosso código não é o limite.
+   +0,7 %, LTO "fat" + `x86-64-v3` +1,3 %, ruído (D-052): aqui a CPU do nosso código não é o limite. **O mimalloc,
+   portado em 17/12 (D-060)** com as opções do VODKA (`apps/larp/src/main.rs`), deu +11,3 % no corte: com a neblina fora
+   o limite passou à thread de envio, que esperava o lock do heap do Windows.
 2. **Threads de lista** (`225e47f8a`, acima) e **tearing** (acima). **Medido em 11/12:** threads de lista em metade das
    CPUs (6) por padrão; o tearing não ajuda (o `Present` lento é o DWM compondo, e composto não rasga).
 3. **Densidade de pedestres e de carros** (`225e47f8a`, `population.rs`, do `larpcity` #2563): cinco getters do título
@@ -718,3 +763,22 @@ Também atualizados nesta revisão: `larp`/`larpcity`, `nomesh` (12 branches nov
 - Float rápido na AMD (`vodkardna`: 0x19; estrito na RDNA 2/3 por causa de manchas pretas de NaN): já escolhemos a forma
   de float da GCN (D-049).
 - DLSS 5, FSR FG, XeSS, launcher, Linux e controles.
+
+## Revisão de 2026-12-20: PengVIn e o motor do victory-bogdy (Radicle), trazidos pelo usuário
+
+Remotos novos: `pengvin` e `bogdyrad` (git por HTTPS no seed `iris.radicle.network`, `https://iris.radicle.network/<rid>.git`;
+os patches do Radicle vêm com `+refs/namespaces/*:refs/rad/pengvin/*`).
+
+- **Nada se porta agora para os 20 fps.** O PengVIn roda só no Linux, com um backend Vulkan próprio e caminhos nativos de
+  GFX10–12; os 81 patches são controles, mods, FSR/DLSS, RDNA 3–4 e correções do tradutor deles para SPIR-V. O motor do
+  bogdy (V2.7.0, base VODKA) recusa a placa sem SM 6.6, sem enhanced barriers ou sem mesh shaders: a RX 580 não tem
+  nenhum dos três, e o que ele muda é para RDNA 2–4 (o próprio `docs/v2.7/LOW_END_HARDWARE.md` dele diz isso).
+- **Duas ideias para depois:**
+  - **Para a fase da VRAM** (o FSR caber), o bogdy pede ao streaming do título 0 a 2 níveis a menos de toda textura
+    (`cardmem.rs`, `TextureDetail`, por um hook na escolha de banda do título) e tem uma "escada de 8 GB" e heaps menores
+    em placas pequenas. É por hook no exe (endereços), então o porte precisa de cuidado com a regra de nada do jogo no repo.
+  - **Para a thread de envio**, o PengVIn sabe das escritas do título nos sites que as fazem (`pengvin-game/src/hooks/title_writes.rs`:
+    os commits de lotes de entidades, o writeback explícito, o unmap de mapeamentos da CPU, a decodificação de stream), em
+    vez de perguntar ao kernel. Aqui isso cortaria write watch e guardas onde os hooks cobrem, mas os hooks são do exe
+    deles (endereços e bytes conferidos), e só valeria medindo antes quanto dos nossos refreshes esses sites cobrem.
+

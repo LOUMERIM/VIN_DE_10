@@ -60,21 +60,26 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     MODES.contains(&size).then_some(size)
 }
 
-/// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
-/// height): the title's own upscaler's scale (Series X; 2/3 without it).
-/// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
-/// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
-/// (said why).
+/// `VICTORY_RENDER_SCALE=<s>`, 0.33 to 1.0 (0.5: half the output's width and
+/// height; 0.4: 768x432 for 1080p): the title's own upscaler's scale (Series
+/// X; 2/3 without it). Tested at 1.0 (run res-4) and 0.5 (the low profile's
+/// cut since 2026-12-07); below 2/3 the title's largest render size (+0x94,
+/// max(2/3, scale)) stays at 2/3. `None` if unset or out of range (said why).
 pub fn asked_render_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_RENDER_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
-        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.5 to 1.0");
+        eprintln!("VIctory: VICTORY_RENDER_SCALE={spec}: expected 0.33 to 1.0");
     }
     scale
 }
 
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
+    spec.trim().parse::<f32>().ok().filter(|s| (0.33..=1.0).contains(s))
+}
+
+/// FidelityFX's scale: 0.5 to 1.0 (crashed at 0.5 already, run res-6).
+pub fn parse_ffx_scale(spec: &str) -> Option<f32> {
     spec.trim().parse::<f32>().ok().filter(|s| (0.5..=1.0).contains(s))
 }
 
@@ -82,7 +87,7 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
 /// S). Crashed at 0.5 (run res-6); see the module's notes.
 pub fn asked_ffx_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
-    let scale = parse_render_scale(&spec);
+    let scale = parse_ffx_scale(&spec);
     if scale.is_none() {
         eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0");
     }
@@ -339,8 +344,11 @@ mod tests {
         assert_eq!(parse_render_scale("0.67"), Some(0.67));
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
         assert_eq!(parse_render_scale("1"), Some(1.0));
-        assert_eq!(parse_render_scale("0.4"), None);
+        assert_eq!(parse_render_scale("0.4"), Some(0.4));
+        assert_eq!(parse_render_scale("0.3"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+        assert_eq!(parse_ffx_scale("0.4"), None);
+        assert_eq!(parse_ffx_scale("0.5"), Some(0.5));
     }
 
     /// The calls and loads in the bytes compared are the ones the
