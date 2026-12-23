@@ -463,6 +463,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Its shader that `VICTORY_SKIP_PIPELINES` names, by place in `shaders`, once looked for:
+    /// asked at every draw (5 % of an indirect one's time, the names compared each time).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    skipped: OnceLock<Option<usize>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -533,6 +537,14 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a name in `container` begins with `name`.
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+fn has_name(container: &[u8], name: &str) -> bool {
+    let name = name.as_bytes();
+    let begins = |at: usize| at == 0 || !(container[at - 1].is_ascii_alphanumeric() || container[at - 1] == b'_');
+    !name.is_empty() && container.windows(name.len()).enumerate().any(|(at, w)| w == name && begins(at))
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
@@ -569,13 +581,19 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
             return Some(shader.hash.as_str());
         }
     }
-    if hashes.is_empty() {
+    // `VICTORY_SKIP_NAMED=<beginnings of names, comma-separated>`: programs by
+    // the name their container has, for a pass of hundreds of programs.
+    static NAMED: OnceLock<Vec<String>> = OnceLock::new();
+    let named = NAMED.get_or_init(|| {
+        let value = std::env::var("VICTORY_SKIP_NAMED").unwrap_or_default();
+        value.split(',').map(str::trim).filter(|name| name.len() >= 8).map(str::to_owned).collect()
+    });
+    if hashes.is_empty() && named.is_empty() {
         return None;
     }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    let skips = |shader: &Shader| hashes.contains(&shader.hash) || named.iter().any(|name| has_name(&shader.container, name));
+    let at = *p.skipped.get_or_init(|| p.shaders.iter().position(|shader| skips(shader)));
+    at.map(|n| p.shaders[n].hash.as_str())
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -677,6 +695,8 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        skipped: OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -889,6 +909,15 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_program_is_known_by_the_beginning_of_its_name() {
+        let container = b"\x01\x00\0CS_SomePass_11aa22bb_Wrapped\0other_CS_NextPass\0";
+        assert!(has_name(container, "CS_SomePass_"));
+        assert!(!has_name(container, "SomePass_"));
+        assert!(!has_name(container, "CS_NextPass"));
+        assert!(!has_name(container, ""));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

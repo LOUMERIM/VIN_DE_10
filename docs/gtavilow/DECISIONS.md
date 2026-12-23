@@ -56,6 +56,100 @@ As ferramentas do Claude rodam numa sandbox: o que ele grava fora das pastas da 
 procura lá primeiro), cópia do `msvc-env.ps1` em `.local\`, e cada rodada grava `console.txt` ao lado
 do `memwatch.csv` (a pasta de rodadas fica em `D:\`, gravada pelo processo do usuário e legível pelo Claude).
 
+**D-083 (2026-12-22). A thread de envio: ajudantes acima da prioridade normal, uma passada em vez de três, e só as texturas
+escritas conferidas de novo** (`VICTORY_HELPERS_ABOVE=1`, `VICTORY_PLAN_UNION=1`, `VICTORY_TEXTURES_KEPT=1` no perfil low; a tecla
+F3 seguida por uma thread própria e `send_copied` só nas cópias que têm os bytes, em todos os perfis). A CPU está cheia: uma
+ajudante acordada na prioridade normal esperava milissegundos por um núcleo, e a de envio esperava por ela. Atualizações de
+cópias 14–15 → 9–10 ms por quadro; médias −0,8 (±0,2), −0,4 (±0,3) e −1,1 ms (±0,3) (`ab63-k`, `ab65-k`). Descartados no mesmo
+dia: cortar o envio no meio (`VICTORY_SPLIT_SEND`, +1,0 ms), a thread de envio antes de todas (`VICTORY_LANE_PRIORITY=15`: ela
+fica 10 ms mais curta e o quadro não, porque o título passa a esperar), perguntas sem trava (`VICTORY_LAST_NOTES`, sem efeito) e
+cópias uma a uma (`VICTORY_REFRESH_SORTED`, +1,0 ms de atualizações). Os quatro ficam no código, desligados.
+
+**D-082 (2026-12-22). Cada chamada de mesh segurada recebe uma fatia do tamanho que o programa dela precisa**
+(`VICTORY_MESH_OWN_SLICES=1`). Antes, um programa que uma vez não coube nos 4 MB ficava "grande" para sempre, e uma rodada com
+uma chamada dele dava 32 MB a todas e só levava 6: 12 chamadas grandes por quadro no começo, 677 aos 8 min, 1 749 andando, e as
+rodadas de 147 para 255 e 543 por quadro (três esperas da placa em cada). Agora o passe de conversão diz quantas vezes a fatia
+precisa dobrar, e a rodada fecha quando a memória dela enche. 274 → 184 rodadas, −1,3 ms (±0,5; `ab-slices-k`).
+
+**D-081 (2026-12-22). 16 listas do host gravam num alocador, uma depois da outra** (`VICTORY_SHARED_ALLOCATORS=16`;
+`crates/victory-gpu/src/host/allocs.rs`). Na RX 580 um alocador toma 1,00 MB da memória compartilhada, seja o que for que se
+grave nele, e 1,1 ms para nascer (`lists_and_their_allocators`); o mundo mantém ~1 500 listas vivas. O alocador é de uma lista
+só entre a abertura e o fechamento, e é zerado quando a última lista dele rodou. Compartilhada 5 982 → 4 671 MB, e sem a
+queda por falta de memória que o movimento da câmera causava (`mov58-k` contra `mov59-k`). O fps parado é o mesmo (mediana
+18,9 → 19,0): a média subiu de 16,3 para 19,1 só porque as pausas de S4, que são de fora, não houve naquela hora. Com isso as listas ociosas não são mais soltas (a varredura parava a thread de envio 20–98 ms).
+Descartado: janelas em grade fina (`VICTORY_WINDOW_KB`/`_TAILS`), que economizam 0,5 GB e derrubaram o jogo (`win1m-k`).
+
+**D-080 (2026-12-22). Um registro de sampler num heap de views (ou o contrário) deixa o slot nulo** (sem chave, em todos os perfis).
+O `make` criava o descritor sem olhar o tipo do heap. No driver da AMD um sampler são 16 bytes, e um slot do nosso heap de rascunho
+guarda ali dois ponteiros do próprio driver: a cópia seguinte daquele slot lia por eles. Foi o que derrubou a `fin51-k` aos ~955 s,
+cinco threads ao mesmo tempo em `CopyDescriptorsSimple`; os bytes do sampler estavam nos cinco slots de rascunho (lidos no processo
+parado). O teste `a_record_of_the_other_kind_of_heap_makes_nothing` cai com `0xc0000005` sem a guarda e passa com ela. O defeito é
+anterior às chaves de 22/12. **Não se sabe ainda por que o título tinha registros de sampler ali:** um aviso no console passa a dizer
+o slot e o endereço.
+
+**D-079 (2026-12-22). O perfil low deixa de fora o passe que sombreia o que os raios acertam** (`VICTORY_SKIP_NAMED=CS_RaytracingResolve_`,
+só sem `-RayTracing`). Sem o `VICTORY_BVH_BUILDER` as estruturas dos raios nunca são escritas (`bvh_skip.rs`), então nada é acertado, e
+mesmo assim o título manda 140 dispatches por quadro de 37 programas na cela (378 programas ao todo, daí a chave ser pelo começo do
+nome). Em `ab-rr-k`, 10 s de cada em turnos, as capturas dos dois lados têm as mesmas medidas de imagem. O ganho não ficou separado:
+−0,58 ms (±0,68) dentro da rodada, e 50,4 contra 51,8 ms entre `rr47-k` e `stab47-a`, que também diferem no `VICTORY_TRAIL` e em 6 % de
+draws. Só visto na cela. `-More @{VICTORY_SKIP_NAMED=''}` volta ao de antes.
+
+**D-078 (2026-12-22). O exe das rodadas e do release passa a ser compilado com LTO inteiro, uma unidade de código e
+`target-cpu=x86-64-v3`** (`CARGO_PROFILE_DIAG_LTO=fat`, `CARGO_PROFILE_DIAG_CODEGEN_UNITS=1`, `RUSTFLAGS=-C target-cpu=x86-64-v3`; ~9 min
+em vez de 2–4, sem o jogo aberto). O perfil `diag` era sem LTO e com 16 unidades. De ~18 para 19,2 fps em rodadas diferentes
+(`tl44-k`/`ab-us-k` → `stab47-a`), com a placa passando de ~94 para 97–100 % ocupada. Em 11/12 dava +1,3 % porque o muro era a
+placa. O AVX2 não exclui ninguém: a imagem do título já o usa. O build de trabalho (`next<NN>`) continua o rápido.
+
+**D-077 (2026-12-22, corrigida à noite). O que a placa entrega depois do aviso adiantado não entra por cima da nota de uma página do
+heap do título, nem entre dois trechos que ele acabou de escrever** (`VICTORY_LATE_KEEP=1`, com `VICTORY_TELL_AHEAD`). **É a causa das
+quedas do D-072:** avisado cedo, o título devolve a memória de uma tabela que a placa ainda ia escrever e refaz ali uma página de
+peças pequenas. No fim de cada página dessas há uma nota de 24 bytes (a próxima página, de quem ela é, quantas peças cabem). Refeita
+para o mesmo tamanho de peça, a nota sai igual à que havia antes da tabela; a comparação por valor não vê escrita nenhuma, a tabela
+entra por cima, e o título cai ao percorrer as páginas (`+0x4e9b4b2`, `+0x4e9b54a`). As três quedas com rastro (`slow60-n1`, `-k2`,
+`-q1`) são todas sobre uma nota.
+O atraso tem duas origens: o aviso adiantado e **o rodízio de comparações da D-064 (`VICTORY_HOT_COMPARE`)**, que só nota uma escrita nova
+da placa no heap até 16 comparações depois, com ou sem aviso adiantado.
+Regras: (1) se o bloco de 64 KiB termina agora numa nota válida (próxima = 0 ou `…ffe8`, dona legível abaixo de 1 TiB, até 4 096
+peças) e é de uma vista, ele é uma página do heap: nada da placa entra nele, e os bytes do título sobem de novo para a cópia dela; o
+console diz as primeiras 80 vezes ("a page of the title's heap stays"); (2) entre dois trechos que uma preparação já achou escritos
+pelo título na mesma página de 4 KiB, os bytes da placa ficam de fora (~150 trechos, 0,5 KiB por quadro: são os zeros dos campos
+novos dele).
+**Três versões anteriores estavam erradas:** a da tarde (o bloco inteiro fora se o título escreveu nele) não rodava quando uma
+preparação refechava o bloco antes do pouso, e caiu com a chave ligada (`slow60-k2`); com isso consertado ela deixava 140–240 páginas da
+placa fora por quadro e subia de volta para a placa o que ela tinha limpado (`slow60-p1`); a nota guardada só se "escrita desde o
+último aviso" também caiu (`slow60-q1`); e a guarda só da nota segurou uma queda em 40 min (`slow60-s1`), mas a tabela entrava em
+~5 páginas por minuto antes da nota (`slow60-t1`). Descartadas: `VICTORY_TELL_HOLD` (10–13 ms por quadro) e segurar o aviso por
+tempo.
+
+**D-076 (2026-12-22). Uma preparação junta partes de todas as filas do título, e depois de um passo só se atualiza de novo o que ele
+escreveu** (`VICTORY_JOIN_QUEUES=1`; `VICTORY_WRITTEN_ONLY=1` com `VICTORY_FRONT_ALL=1`): −2,38 (±0,38) e −2,31 ms (±0,44) por quadro em
+`ab-jq-k`. As preparações por quadro foram de ~15 para ~4–7. Entram com elas `VICTORY_UNDER_ASIDE=1`, `VICTORY_LATE_WAIT_LISTS=512` e
+`VICTORY_SWEEP_EVERY=6000` (−0,59 ±0,59, −0,74 ±0,71 e −0,33 ±0,63 em `ab-us-k`: no limite do que se mede, nenhuma piora).
+
+**D-074 (2026-12-22). O perfil low liga as chaves da noite de 21/12 que ganharam na comparação dentro da rodada** (thread própria para
+enviar e para apresentar, fila de cópia para os envios, tabelas em lote, chaves de vista pronta, ondas em pares, buffers
+constantes lidos da cópia, e as pequenas que não perderam) **e desliga o DRED** nas builds de diagnóstico: ele grava cada comando das
+listas e custava perto de 1 fps. Para investigar uma perda de dispositivo: `-More @{VICTORY_D3D12_DRED='light'}`.
+
+**D-075 (2026-12-22). Com o aviso adiantado, toda tabela de descritores reescrita sob um desenho no ar é feita de novo, até 1 024
+descritores.** O `VICTORY_TELL_AHEAD` deixava de fora as de mais de 64 e as que o shader indexa por constante: ~70 slots por quadro
+eram trocados embaixo dos desenhos que ainda iam lê-los. O passe das sondas de luz do título (`5ed77e9e`) lia o seu tamanho pela
+entrada 20 de 89, achava memória de outro quadro e rodava 43 ms em vez de 0,1, até o limite dos laços; era isso o fps que caía de
+17 para 7–12 por minutos em quase toda rodada com stamps (e no `ab-front-k`), que antes pus na conta da memória da placa. As quedas
+do título depois de 5–10 minutos não vinham disto, como supus: a causa é a do D-077.
+
+**D-073 (2026-12-22). No máximo 896 MB de janelas de memória do título na placa** (`VICTORY_CARD_WINDOWS_MB`, 3 584 antes). O tanto que ia
+para lá mudava de rodada para rodada, e com 1,9 GB a placa passava do orçamento de 7,37 GB: a mesma build dava 9–15 fps em
+vez de 17. Com 1 280 e as texturas em todos os níveis ela ainda encostou no teto (7,35 GB, ~10 fps, `ab-front-k`); com 896
+fica em 6,5 GB e ~18 fps (`ab-fs-k`). E a memória de envio guardada entre submissões vai de 64 para 192 MB
+(`VICTORY_SEND_SPARE_MB`): −0,7 a −1,0 ms por quadro.
+
+**D-072 (2026-12-22). O título é avisado um quadro antes de que a placa terminou** (`VICTORY_TELL_AHEAD=1` com `VICTORY_QUIET_WAIT=1`, no
+perfil low): de ~15,2 para ~17 fps, ao custo de até um quadro de atraso no controle. O que ele escreve cedo demais é tratado
+em cada lugar (`crates/victory-gpu/src/ahead.rs`): as submissões seguintes esperam o pouso, os bytes mais novos dele não são
+cobertos pelos da placa, os descritores que a placa ainda lê mudam depois, e um quadro que move dados carregados não é
+avisado antes. `-More @{VICTORY_TELL_AHEAD=''}` volta à espera inteira. **As quedas que ele trouxe estão no D-077.**
+
 **D-071 (2026-12-20). O perfil low desenha o mundo a 0,4 da tela** (`VICTORY_RENDER_SCALE=0.4`, escalado pelo upscaler do próprio jogo): 14,14/14,19 fps contra 13,38 a 0,5 (+6 %, `rs40-k`). Escolha do usuário, que pediu para não mexer mais nisso. Quem quiser a imagem mais nítida passa `VICTORY_RENDER_SCALE = '0.5'` em `-More`.
 
 **D-070 (2026-12-20). Os blocos quentes dos guardas e a prioridade das threads de lista ficam desligados.** `VICTORY_GUARD_HOT` (1000 e 250) não muda nada: 7 de ~290 blocos por quadro achados quentes, porque o bloco tinha de ser escrito de novo até 50 ms depois do descanso, e esses são escritos uma vez por quadro (~71 ms a 14 fps). Alargar essa folga para 200 ms acha os quentes, mas cada um passa a contar como escrito em toda pergunta: as cópias para a placa dobram (8 → 17,6 ms por quadro) e o fps cai 11 % (12,34/12,42 contra 14,00/13,77). A folga não ficou no código. `VICTORY_THIN_PRIORITY=-1` corta as esperas do título nas travas dos guardas de 15–24 para 9–10 ms por quadro sem mudar o fps (13,65/13,95 contra 14,00/13,77, a placa 88–92 % ocupada): fica desligada até a placa deixar de ser o muro. Motivo novo para reabrir: o fps limitado pela CPU de novo (escala menor, placa mais leve).

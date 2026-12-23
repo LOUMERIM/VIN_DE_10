@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 pub mod census;
 pub mod opt;
+pub mod uniform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -229,6 +230,8 @@ pub(crate) struct Module {
     /// Reads of tables the host fills before the dispatch and that nothing
     /// writes while the shader runs ([`Module::pure_read`]).
     pure_reads: std::collections::HashSet<u32>,
+    /// Answers for a half of the host's wave, each with the value it reads ([`Module::pin`]).
+    pins: Vec<(u32, V)>,
 }
 
 impl Module {

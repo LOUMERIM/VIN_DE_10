@@ -256,6 +256,12 @@ struct Idle(crate::host::HostList, u64, u64);
 /// one given last, so those that waited longest are the ones no frame needs.
 #[cfg(windows)]
 pub(crate) fn let_go_idle(ms: u64) {
+    // Lists that share their allocators keep no command memory while they
+    // are idle, and letting go of them took the submitting thread 40 ms each
+    // time (167 sweeps in 18 minutes, up to 98 ms, runs mov59-k, win1m-k).
+    if crate::host::allocs::each() > 0 {
+        return;
+    }
     let gone: Vec<Idle> = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let n = idle.lists.iter().take_while(|i| crate::host::long_ago(i.2, ms, 2)).count();
@@ -370,6 +376,10 @@ fn idle_most() -> usize {
     }) {
         return n;
     }
+    // An idle list that shares its allocator keeps none.
+    if crate::host::allocs::each() > 0 {
+        return IDLE_LISTS;
+    }
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     static LOOKED: AtomicU64 = AtomicU64::new(0);
     static MOST: AtomicUsize = AtomicUsize::new(IDLE_LISTS);
@@ -477,25 +487,39 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.lists.pop();
-        if let Some(Idle(_, bytes, _)) = &taken {
-            idle.bytes -= bytes;
+    match idle_list() {
+        Some(list) => {
+            if crate::host::allocs::each() > 0 {
+                list.open(false);
+            }
+            Some(list)
         }
-        idle.low = idle.low.min(idle.lists.len());
-        taken
-    };
-    match idle {
-        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// A list out of the pool: open, or closed if lists share their allocators
+/// (one that is open keeps the others from its allocator).
+#[cfg(windows)]
+fn idle_list() -> Option<crate::host::HostList> {
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = idle.lists.pop();
+    if let Some(Idle(_, bytes, _)) = &taken {
+        idle.bytes -= bytes;
+    }
+    idle.low = idle.low.min(idle.lists.len());
+    taken.map(|Idle(list, _, _)| list)
 }
 
 /// A host list from [`fresh_list`], closed: the next call on the list that
 /// gets it is a reset, which wants it closed.
 #[cfg(windows)]
 fn closed_list() -> Option<crate::host::HostList> {
+    if crate::host::allocs::each() > 0
+        && let Some(list) = idle_list()
+    {
+        return Some(list);
+    }
     let fresh = fresh_list()?;
     fresh.close();
     Some(fresh)
@@ -559,8 +583,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay (one that lists share goes back).
+        if crate::host::allocs::each() > 0 {
+            host.clear();
+        } else {
+            host.reset();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.lists.len() < most && idle.bytes + bytes <= IDLE_BYTES {
@@ -569,7 +597,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
     }
     let window = trim_ms();
-    if window == 0 {
+    if window == 0 || crate::host::allocs::each() > 0 {
         return;
     }
     // What none took in the window goes, the longest idle first (the bottom
@@ -1043,6 +1071,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's list Reset");
+    #[cfg(windows)]
+    crate::cores::records();
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
         .lock()

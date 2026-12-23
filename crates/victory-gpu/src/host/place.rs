@@ -69,6 +69,13 @@ impl Placed {
         self.from.is_some()
     }
 
+    /// The source's host copy (from, bytes), or the source itself where the
+    /// bytes come out of the list's upload memory.
+    pub(super) fn source(&self) -> (u64, u64) {
+        let copy = if self.from.is_none() { crate::shadow::peek(self.src as u64, self.len as u64) } else { None };
+        copy.map_or((self.src as u64, self.len as u64), |s| s.span())
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -116,57 +123,118 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads on the CPU what one of their copies at its
-/// place, ahead of it, waits for its readers ([`Waits::ForReaders`]) with. (A
-/// reader ahead of the copy wants what was there before it, and the steps are
-/// done in this order: `VICTORY_PLACED_READERS=0` counts those as well, as
-/// before.)
-pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
+/// A step by its place: which of the submission's lists, and which of its steps.
+pub(super) type Place = (usize, usize);
+
+/// The first step of `runs` that reads on the CPU what one of their copies at
+/// its place, ahead of it, waits for its readers ([`Waits::ForReaders`]) with:
+/// that copy, and the step. (A reader ahead of the copy wants what was there
+/// before it, and the steps are done in this order: `VICTORY_PLACED_READERS=0`
+/// counts those as well, as before.)
+pub(super) fn reader(runs: &[&HostList], written: &[(usize, usize)]) -> Option<(Place, Place)> {
     static ALL: OnceLock<bool> = OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
+    // The destinations, joined, and each with its copy.
     let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut copies: Vec<((usize, usize), Place)> = Vec::new();
     let waits = |p: &Placed| matches!(p.waits(written), Waits::ForReaders);
     if all {
-        for list in runs {
-            let steps = &list.deferred().copies;
-            let placed = steps.iter().filter_map(|s| if let Step::Placed(p) = s { Some(p) } else { None });
-            let placed: Vec<_> = placed.filter(|p| waits(p)).map(|p| (p.dst, p.dst + p.len)).collect();
-            join_ranges(&mut ranges, placed);
+        for (n, list) in runs.iter().enumerate() {
+            for (i, step) in list.deferred().copies.iter().enumerate() {
+                if let Step::Placed(p) = step
+                    && waits(p)
+                {
+                    copies.push(((p.dst, p.dst + p.len), (n, i)));
+                }
+            }
         }
+        join_ranges(&mut ranges, copies.iter().map(|c| c.0));
     }
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| {
+    for (n, list) in runs.iter().enumerate() {
+        for (i, step) in list.deferred().copies.iter().enumerate() {
             // What reads, by kind ([`READERS`]).
-            let (read, kind) = match step {
+            let (from, to, kind) = match step {
                 Step::Placed(p) => {
                     let read = p.from.is_some() && touches(&ranges, p.src, p.src + p.len);
                     if !all && waits(p) {
                         join_ranges(&mut ranges, [(p.dst, p.dst + p.len)]);
+                        copies.push(((p.dst, p.dst + p.len), (n, i)));
                     }
-                    (read, 0)
+                    if !read {
+                        continue;
+                    }
+                    (p.src, p.src + p.len, 0)
                 }
-                _ if ranges.is_empty() => (false, 0),
-                &Step::Copy(_, src, len) => (touches(&ranges, src, src + len), 1),
-                &Step::Fill(_, src, len, _) => (touches(&ranges, src, src + len), 2),
+                _ if ranges.is_empty() => continue,
+                &Step::Copy(_, src, len) => (src, src + len, 1),
+                &Step::Fill(_, src, len, _) => (src, src + len, 2),
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
-                    (touches(&ranges, at, at + len), 3)
+                    (at, at + len, 3)
                 }
-                Step::Host(_, (from, to)) => (touches(&ranges, *from, *to), 4),
-                _ => (false, 0),
+                Step::Host(_, (from, to)) => (*from, *to, 4),
+                _ => continue,
             };
-            #[cfg(feature = "diagnostics")]
-            if read {
-                READERS[kind].fetch_add(1, Ordering::Relaxed);
+            if !touches(&ranges, from, to) {
+                continue;
             }
+            #[cfg(feature = "diagnostics")]
+            READERS[kind].fetch_add(1, Ordering::Relaxed);
             let _ = kind;
-            read
-        })
-    })
+            let copy = copies.iter().rev().find(|c| c.0.0 < to && from < c.0.1 && c.1 != (n, i));
+            return Some((copy.map_or((n, i), |c| c.1), (n, i)));
+        }
+    }
+    None
 }
 
+/// Whether there is a [`reader`].
+pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
+    reader(runs, written).is_some()
+}
+
+/// Diagnostics: a [`reader`] that flights were waited for: the kinds of both,
+/// their bytes, and whether they are of one list, for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(super) fn waited(runs: &[&HostList], written: &[(usize, usize)]) {
+    let Some((copy, by)) = reader(runs, written) else {
+        return;
+    };
+    let from = match runs[copy.0].deferred().copies.get(copy.1) {
+        Some(Step::Placed(p)) => format!(
+            "a copy of {:#x} bytes out of {}{}{}",
+            p.len,
+            if p.from.is_some() { "upload memory" } else { "a host copy" },
+            if touches(written, p.src, p.src + p.len) { ", the source under flights" } else { "" },
+            if touches(written, p.dst, p.dst + p.len) { ", the destination under flights" } else { "" },
+        ),
+        _ => "?".into(),
+    };
+    let to = match runs[by.0].deferred().copies.get(by.1) {
+        Some(Step::Fill(_, _, len, to)) => format!(
+            "a fill of {len:#x} bytes ({})",
+            match to {
+                Some(card_steps::FillTo::Slot(..)) => "of a slot",
+                Some(card_steps::FillTo::Buffer(_)) => "of a buffer",
+                None => "of upload memory",
+            }
+        ),
+        Some(Step::Texture(_)) => "a texture".into(),
+        Some(Step::Copy(..)) => "a buffer copy".into(),
+        Some(Step::Host(..)) => "a step of ours".into(),
+        _ => "another copy".into(),
+    };
+    let place = if copy.0 == by.0 { "in its list" } else { "in a later list" };
+    let mut noted = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    *noted.get_or_insert_with(Default::default).entry(format!("{from}, read by {to} {place}")).or_default() += 1;
+}
+
+/// [`waited`] since the last frame line.
+#[cfg(feature = "diagnostics")]
+pub(super) static WAITED: Mutex<Option<std::collections::BTreeMap<String, u64>>> = Mutex::new(None);
+
 /// Diagnostics: the steps found reading what a copy at its place writes
-/// ([`read_by`]) since the last frame line: another such copy, a buffer copy,
+/// ([`reader`]) since the last frame line: another such copy, a buffer copy,
 /// a fill, a texture, a step of ours.
 #[cfg(feature = "diagnostics")]
 pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];

@@ -276,6 +276,13 @@ pub fn run(
     if let Some(min) = std::env::var("VICTORY_HOST_MIN_WAVE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
         victory_shader::emit::set_host_min_wave(min);
     }
+    // `VICTORY_HOST_TWINS=1`: as for a host whose view heaps hold raw twins
+    // and a null slot before them (AMD: `probe_view_limit` in
+    // `victory-gpu`'s `descriptor/host.rs`), as every run there does.
+    if std::env::var("VICTORY_HOST_TWINS").is_ok_and(|v| v.trim() == "1") {
+        victory_shader::emit::set_raw_views(1 << 21);
+        victory_shader::emit::set_view_heap_limit((1 << 21) - 1);
+    }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
     victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").map_or_else(
         || host_caps.is_some_and(|(_, rdna)| rdna),

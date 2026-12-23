@@ -135,14 +135,19 @@ pub const USER_DISPATCH_PAIRS_X: u32 = 0x107;
 /// had no per-half form ([`Shader::paired_op`]), since the start.
 pub static PAIRS_REFUSED: [std::sync::atomic::AtomicU32; 200] = [const { std::sync::atomic::AtomicU32::new(0) }; 200];
 
+/// Heap handles of programs whose host waves hold two console waves ([`Pairs`]), since the start:
+/// [all, left non-uniform by `Module::settle_halves`].
+pub static HALVES_HANDLES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pairs {
     /// The thread's half (`i1`: the upper one).
     pub half: V,
-    /// The thread's index in the host group (0..63), which is its lane.
+    /// The thread's lane in the host's wave (0..63): its index in a host group of 64.
     pub tid: V,
-    /// The console group's id along X.
-    pub group_x: V,
+    /// The console group's id along X; `None`: both halves are waves of one console group of
+    /// several (`Lower::split_prologue`), whose group and thread ids are the host's own.
+    pub group_x: Option<V>,
     /// The console group's size.
     pub console: [u32; 3],
     /// An operation with no per-half form was asked for.
@@ -436,6 +441,9 @@ impl Shader {
             let m = s.m.i32(31);
             s.m.bin(block, Bin::And, v, m)
         };
+        if p.group_x.is_none() && matches!(opcode, 94..=96) {
+            return None;
+        }
         // The half's own lanes of a ballot: (lower half's bits, upper half's bits).
         let ballot = |s: &mut Self, cond: V| {
             let four = s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -446,7 +454,7 @@ impl Shader {
         match opcode {
             // groupId: X is the console group's
             94 => match self.m.int_value(*args.first()?)? {
-                0 => Some(p.group_x),
+                0 => p.group_x,
                 _ => None,
             },
             // threadIdInGroup: the half's lane, laid out as the console group
@@ -494,7 +502,9 @@ impl Shader {
                 let (lo, hi) = ballot(self, asked);
                 let bits = mine(self, lo, hi);
                 let z = k(self, 0);
-                Some(self.m.cmp(block, if opcode == 113 { pred::NE } else { pred::EQ }, bits, z))
+                let r = self.m.cmp(block, if opcode == 113 { pred::NE } else { pred::EQ }, bits, z);
+                self.m.pin(r, cond);
+                Some(r)
             }
             // waveReadLaneAt: the lane in the thread's half
             117 => {
@@ -504,7 +514,9 @@ impl Shader {
                 let l_hi = self.m.bin(block, Bin::Add, l, k32);
                 let lo = self.op_raw(block, name, Attr::NoUnwind, ret, 117, &[v, l]);
                 let hi = self.op_raw(block, name, Attr::NoUnwind, ret, 117, &[v, l_hi]);
-                Some(mine(self, lo, hi))
+                let r = mine(self, lo, hi);
+                self.m.pin(r, v);
+                Some(r)
             }
             // waveReadLaneFirst: the first lane of the thread's half that runs
             118 => {
@@ -522,7 +534,9 @@ impl Shader {
                 let l_hi = self.m.bin(block, Bin::And, l_hi, m63);
                 let lo = self.op_raw(block, &at, Attr::NoUnwind, ret, 117, &[v, l_lo]);
                 let hi = self.op_raw(block, &at, Attr::NoUnwind, ret, 117, &[v, l_hi]);
-                Some(mine(self, lo, hi))
+                let r = mine(self, lo, hi);
+                self.m.pin(r, v);
+                Some(r)
             }
             // waveActiveOp (sum, product, min, max) and waveActiveBit (and, or, xor): over each
             // half, the other half's lanes giving the identity
@@ -563,13 +577,49 @@ impl Shader {
                 let hi = self.op_raw(block, name, Attr::NoUnwind, ret, opcode, &hi_args);
                 Some(mine(self, lo, hi))
             }
+            // wavePrefixOp of a sum: the lower half's lanes come before the upper half's, so only
+            // the upper half's needs the lower's left out.
+            121 => {
+                let v = *args.first()?;
+                if self.m.int_value(*args.get(1)?)? != 0 {
+                    return self.refuse();
+                }
+                let ty = self.m.type_of(v);
+                let zero = if ty == i32t {
+                    k(self, 0)
+                } else if ty == self.t.f32 {
+                    self.m.f32(0)
+                } else {
+                    return self.refuse();
+                };
+                let in_hi = self.m.select(block, p.half, v, zero);
+                let lo = self.op_raw(block, name, Attr::NoUnwind, ret, opcode, args);
+                let mut hi_args = args.to_vec();
+                hi_args[0] = in_hi;
+                let hi = self.op_raw(block, name, Attr::NoUnwind, ret, opcode, &hi_args);
+                Some(mine(self, lo, hi))
+            }
             // Quad operations stay inside a half; anything else wave-wide has no per-half form
-            // here yet (ballots, prefixes, all-equal, bit counts, match).
-            115 | 116 | 121 | 135 | 136 | 165..=167 => {
+            // here yet (all-equal, bit counts, match; a ballot's is [`Shader::ballot`]).
+            115 | 116 | 135 | 136 | 165..=167 => {
                 PAIRS_REFUSED[(opcode as usize).min(PAIRS_REFUSED.len() - 1)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.refuse()
             }
             _ => None,
+        }
+    }
+
+    /// The lanes here where `cond` holds, as the console's mask: (lanes 0-31, lanes 32-63). With
+    /// [`Pairs`], the lanes of the thread's half and none.
+    pub fn ballot(&mut self, block: usize, cond: V) -> (V, V) {
+        let four = self.m.named_struct("dx.types.fouri32", vec![self.t.i32; 4]);
+        let b = self.op_raw(block, "waveActiveBallot", Attr::NoUnwind, four, 116, &[cond]);
+        self.meets = true;
+        self.flags |= flags::WAVE_OPS;
+        let (lo, hi) = (self.m.extract(block, b, 0), self.m.extract(block, b, 1));
+        match self.pairs {
+            Some(p) => (self.m.select(block, p.half, hi, lo), self.m.i32(0)),
+            None => (lo, hi),
         }
     }
 
@@ -910,6 +960,11 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if self.pairs.is_some() {
+            let (_, left) = self.m.settle_halves();
+            HALVES_HANDLES[0].fetch_add(u64::from(self.nonuniform_handles), std::sync::atomic::Ordering::Relaxed);
+            HALVES_HANDLES[1].fetch_add(left as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

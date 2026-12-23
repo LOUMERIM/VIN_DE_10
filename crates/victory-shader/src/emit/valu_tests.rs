@@ -105,7 +105,15 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_in(body, threads, lds_bytes, false)
+}
+
+/// [`build_cs`]; with `group_x`, the group's id along X is in s14 when `body` starts.
+fn build_cs_in(body: &[u32], threads: u32, lds_bytes: u32, group_x: bool) -> HostShader {
     let mut words = Vec::new();
+    if group_x {
+        words.push(s_mov_b32(14, 5)); // the SGPR after the user's five
+    }
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
     words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -152,7 +160,8 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             slot: 1,
         }],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
+            // 5 user SGPRs: s0..s4
+            rsrc2: (5 << 1) | u32::from(group_x) << 7 | ((lds_bytes / 512) << 15),
             threads: [threads, 1, 1],
         }),
         code,
@@ -620,23 +629,118 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
 
 /// A group of two 32-lane console waves on a host whose waves are 64 lanes
 /// and nothing narrower (`Pad`): each console wave runs in a host wave of its
-/// own, so `v_mbcnt_lo_u32_b32` of a full mask counts only its own wave's
-/// lanes (thread t gets t mod 32), and every thread of the group stores.
-/// Translated as for the RX 580; run on the hardware adapter and WARP.
+/// own, or in a half of one they share (`split`), so `v_mbcnt_lo_u32_b32` of a full mask counts
+/// only its own wave's lanes (thread t gets t mod 32), a compare's mask holds its own lanes'
+/// bits only, `v_readfirstlane_b32` reads its own first lane, and every thread of the group
+/// stores. Translated as for the RX 580; run on the hardware adapter and WARP.
 #[test]
 fn two_console_waves_of_32_run_apart_on_hosts_of_64() {
-    // v3 = v_mbcnt_lo_u32_b32(-1, 0); v16 = thread id x 4; store v3 at v16.
+    // v3 = v_mbcnt_lo_u32_b32(-1, 0); s12 = v_readfirstlane_b32(v0); vcc = 40 < v0;
+    // s13 = s_bcnt1_i32_b32(vcc_lo); v3 |= s13 << 8; v3 |= s12 << 16; v16 = thread id x 4;
+    // store v3 at v16.
     let mut body = Vec::new();
     body.extend_from_slice(&vop3(0x365, 3, 0xC1, 0x80, 0));
+    body.push(vop1(0x002, 12, vgpr(0)));
+    body.push(0x7C00_0000 | 0xC1 << 17 | (128 + 40));
+    body.push(0xBE8D_0F6A);
+    body.extend_from_slice(&vop3(0x36F, 3, sgpr(13), 128 + 8, vgpr(3)));
+    body.extend_from_slice(&vop3(0x36F, 3, sgpr(12), 128 + 16, vgpr(3)));
     body.push(0x3420_0082); // v_lshlrev_b32 v16, 2, v0
     body.extend_from_slice(&[0xE070_1000, 0x8002_0310]); // buffer_store_dword v3, v16, s[8:11], 0 offen
-    let was = (lower::TEST_HOST_WAVE.replace(Some(64)), lower::THREAD_MIN_WAVE.replace(Some(64)));
-    let shader = build_cs(&body, 64, 0);
+    let want: Vec<u32> = (0..64u32)
+        .map(|t| ((t / 32 * 32) << 16) | if t < 32 { 0 } else { 23 << 8 } | (t % 32))
+        .collect();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for split in [false, true] {
+        let was = (
+            lower::TEST_HOST_WAVE.replace(Some(64)),
+            lower::THREAD_MIN_WAVE.replace(Some(64)),
+            lower::TEST_PAIRS.replace(Some(split)),
+        );
+        let shader = build_cs(&body, 64, 0);
+        lower::TEST_HOST_WAVE.set(was.0);
+        lower::THREAD_MIN_WAVE.set(was.1);
+        lower::TEST_PAIRS.set(was.2);
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = match host.compute_pipeline(&shader) {
+                Ok(p) => p,
+                Err(e) if warp => {
+                    eprintln!("{label}: no pipeline for waves of 64 ({e}); skipped");
+                    continue;
+                }
+                Err(e) => panic!("{label}, split {split}: no pipeline for the group: {e}"),
+            };
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(64)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}, split {split}: dispatch failed: {e}"));
+            // (Dword 0 also takes `build_cs`'s own store of every lane's v0: the last to land.)
+            assert_eq!(out[0][1..], want[1..], "{label}, split {split}: each console wave answers for its own lanes");
+            assert!(out[0][0] < 64, "{label}, split {split}: dword 0 holds a thread id or its own value");
+            ran += 1;
+        }
+        // As the other device tests: a machine with no card that runs waves of
+        // 64 (a CI runner: no hardware adapter, and WARP refuses them) skips it.
+        if ran == 0 {
+            eprintln!("no device ran the group, split {split}; skipped");
+        }
+    }
+}
+
+/// Groups of one 32-lane console wave, two to a 64-lane host wave (`Pairs`): each has shared
+/// memory of its own and its own group id, an odd last group runs alone, and a dispatch the host
+/// did not pair (its count is 0) runs them one by one. Run on the hardware adapter and WARP.
+#[test]
+fn two_console_groups_of_32_in_a_host_wave_keep_their_shared_memory_apart() {
+    // LDS[31 - t] = t + 64 g; barrier; dword t + 32 g = LDS[t] (g: the group, s14)
+    let mut body = vec![
+        0x3A0A_009F, // v_xor_b32 v5, 31, v0
+        0x340A_0A82, // v_lshlrev_b32 v5, 2, v5
+        sop2(0x1e, 15, 14, 128 + 6),
+        0x4A0C_000F, // v_add_nc_u32 v6, s15, v0
+        0xD834_0000,
+        0x0000_0605, // ds_write_b32 v5, v6
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x340E_0082, // v_lshlrev_b32 v7, 2, v0
+        0xD8D8_0000,
+        0x0800_0007, // ds_read_b32 v8, v7
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        sop2(0x1e, 15, 14, 128 + 7),
+        0x4A20_0E0F, // v_add_nc_u32 v16, s15, v7
+    ];
+    body.extend_from_slice(&[0xE070_1000, 0x8002_0810]); // buffer_store_dword v8, v16, s[8:11], 0 offen
+    let want: Vec<u32> = (0..3u32).flat_map(|g| (0..32).map(move |t| 31 - t + 64 * g)).collect();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let was = (
+        lower::TEST_HOST_WAVE.replace(Some(64)),
+        lower::THREAD_MIN_WAVE.replace(Some(64)),
+        lower::TEST_PAIRS.replace(Some(true)),
+    );
+    let shader = build_cs_in(&body, 32, 512, true);
     lower::TEST_HOST_WAVE.set(was.0);
     lower::THREAD_MIN_WAVE.set(was.1);
-    let want: Vec<u32> = (0..64).map(|t| t % 32).collect();
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ran = 0;
+    lower::TEST_PAIRS.set(was.2);
+    let word = shader
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::shader::USER_DISPATCH_PAIRS_X))
+        .expect("a program of paired groups")
+        .index as usize;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {label} device; skipped");
@@ -648,30 +752,27 @@ fn two_console_waves_of_32_run_apart_on_hosts_of_64() {
                 eprintln!("{label}: no pipeline for waves of 64 ({e}); skipped");
                 continue;
             }
-            Err(e) => panic!("{label}: no pipeline for the padded group: {e}"),
+            Err(e) => panic!("{label}: no pipeline for the groups: {e}"),
         };
-        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &[View::RawUav(64)],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        // (Dword 0 also takes `build_cs`'s own store of every lane's v0: the last to land.)
-        assert_eq!(out[0][1..], want[1..], "{label}: each console wave counts its own lanes");
-        assert!(out[0][0] < 64, "{label}: dword 0 holds a thread id or a count");
-        ran += 1;
-    }
-    // As the other device tests: a machine with no card that runs waves of
-    // 64 (a CI runner: no hardware adapter, and WARP refuses them) skips it.
-    if ran == 0 {
-        eprintln!("no device ran the padded group; skipped");
+        for (told, groups) in [(3, 2), (0, 3)] {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            ud[word] = told;
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(128)],
+                        samplers: &[],
+                        groups: [groups, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}, told {told}: dispatch failed: {e}"));
+            // (Dword 0 also takes `build_cs`'s own store.)
+            assert_eq!(out[0][1..96], want[1..], "{label}, told {told}: each group reads what its own threads wrote");
+            assert!(out[0][96..].iter().all(|&x| x == 0), "{label}, told {told}: no thread past the last group ran");
+        }
     }
 }
 

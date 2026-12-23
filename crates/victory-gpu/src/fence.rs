@@ -34,9 +34,92 @@ struct Fence {
     /// Titles also read it straight from memory, at the fence's GPU
     /// address.
     value: AtomicU64,
+    /// What `value` was set to before it was so ([`set_ahead`]); 0: it is.
+    ahead: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+}
+
+/// Where the values of the fences there are lie.
+static VALUES: std::sync::RwLock<std::collections::BTreeSet<usize>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+/// Threads in [`stand`] and times anything of what they stand for moved, and
+/// what wakes them.
+static STANDING: Mutex<(usize, u64)> = Mutex::new((0, 0));
+static MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        VALUES.write().unwrap_or_else(|e| e.into_inner()).remove(&(&raw const self.value as usize));
+    }
+}
+
+/// Whether a fence has its value at `at`.
+pub(crate) fn is_value(at: usize) -> bool {
+    VALUES.read().unwrap_or_else(|e| e.into_inner()).contains(&at)
+}
+
+/// Waits until the fence whose value lies at `at` is at `until` or more (or
+/// the title lost its device: all ones), or the title may take it to be
+/// (`crate::ahead`), but no longer than `longest`.
+///
+/// # Safety
+/// The title has the fence ([`is_value`]).
+pub(crate) unsafe fn stand(at: usize, until: u64, longest: std::time::Duration) {
+    // SAFETY: the caller's.
+    let value = unsafe { &*(at as *const AtomicU64) };
+    let there = || {
+        let value = value.load(Ordering::Acquire);
+        value == u64::MAX || value.wrapping_sub(until) as i64 >= 0
+    };
+    if there() {
+        return;
+    }
+    let lock = || STANDING.lock().unwrap_or_else(|e| e.into_inner());
+    let end = std::time::Instant::now() + longest;
+    let mut standing = lock();
+    standing.0 += 1;
+    loop {
+        let moves = standing.1;
+        drop(standing);
+        #[cfg(windows)]
+        let over = there() || crate::ahead::tell(at - std::mem::offset_of!(Fence, value), until);
+        #[cfg(not(windows))]
+        let over = there();
+        standing = lock();
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if over || left.is_zero() {
+            break;
+        }
+        (standing, _) = MOVED.wait_timeout_while(standing, left, |s| s.1 == moves).unwrap_or_else(|e| e.into_inner());
+    }
+    standing.0 -= 1;
+}
+
+/// A fence has a new value, or something went to the card or landed: who
+/// stands for one looks at it.
+pub(crate) fn moved() {
+    // (The lock is taken after what moved: who did not see it stands by now,
+    // and hears of it.)
+    let mut standing = STANDING.lock().unwrap_or_else(|e| e.into_inner());
+    if standing.0 != 0 {
+        standing.1 += 1;
+        drop(standing);
+        MOVED.notify_all();
+    }
+}
+
+/// The title finds the fence at `value` from now on, before it is there: who
+/// waits for it by an event waits on, and values before it that come
+/// meanwhile are not seen.
+pub(crate) fn set_ahead(this: usize, value: u64) {
+    let fence = fence(this as This);
+    let _waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    if fence.value.load(Ordering::Relaxed) < value {
+        fence.ahead.store(value, Ordering::Relaxed);
+        fence.value.store(value, Ordering::Release);
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -55,9 +138,11 @@ pub(crate) extern "system" fn create(
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
+        ahead: AtomicU64::new(0),
         flags,
         waiters: Mutex::new(Vec::new()),
     });
+    VALUES.write().unwrap_or_else(|e| e.into_inner()).insert(&raw const fence.value as usize);
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
@@ -132,7 +217,13 @@ pub(crate) fn set(this: This, value: u64) {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    if value < fence.ahead.load(Ordering::Relaxed) {
+        // (The title was told more already.)
+    } else {
+        fence.ahead.store(0, Ordering::Relaxed);
+        fence.value.store(value, Ordering::Release);
+    }
+    moved();
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -209,6 +300,35 @@ mod tests {
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn a_fence_told_ahead_does_not_go_back_and_its_events_wait() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = gpu_address(f) as usize;
+        assert!(is_value(at) && !is_value(at + 8));
+        fence(f).waiters.lock().unwrap().push((13, 0));
+        set_ahead(f as usize, 13);
+        assert_eq!((completed(f), fence(f).waiters.lock().unwrap().len()), (13, 1));
+        set(f, 11);
+        assert_eq!((completed(f), fence(f).waiters.lock().unwrap().len()), (13, 1));
+        set(f, 13);
+        assert_eq!((completed(f), fence(f).waiters.lock().unwrap().len()), (13, 0));
+        // As any other from here on.
+        set(f, 12);
+        assert_eq!(completed(f), 12);
+        // Who stands for it is let go when it is there.
+        std::thread::scope(|s| {
+            // SAFETY: the fence lives past the thread.
+            let waits = s.spawn(move || unsafe { stand(at, 20, std::time::Duration::from_secs(60)) });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            set(f, 19);
+            set(f, 20);
+            waits.join().unwrap();
+        });
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+        assert!(!is_value(at));
     }
 
     #[test]

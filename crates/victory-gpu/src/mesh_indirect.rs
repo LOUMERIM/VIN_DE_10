@@ -58,7 +58,9 @@ RWByteAddressBuffer commands : register(u2);
 // group count asked for at 4, the groups asked at 8, the records that ran
 // empty (past the output's room) at 12, as the argument clamp notes them
 // for mesh dispatches on the host; at 20 the program of a held call that
-// ran empty (`noting` from 2 on names it).
+// ran empty (`noting` from 2 on names it, its low 20 bits; the bits above
+// say how often the least slice was doubled for this call's, and come back
+// with the doublings its groups wanted).
 RWByteAddressBuffer notes : register(u3);
 uint2 at(uint2 base, uint offset) {
     uint lo = base.x + offset;
@@ -73,12 +75,16 @@ void main() {
     uint largest = 0;
     uint asked = 0;
     uint refused = 0;
+    uint doublings = 0;
     for (uint i = 0; i < records; i++) {
         uint g = i < n ? args.Load(i * stride) : 0u;
         largest = max(largest, g);
         asked += g;
         if (g > capacity - used) {
             refused += g != 0 ? 1u : 0u;
+            while (doublings < 8 && (capacity << doublings) < g) {
+                doublings++;
+            }
             g = 0;
         }
         uint c = i * 40;
@@ -105,7 +111,7 @@ void main() {
             notes.InterlockedAdd(12, refused, was);
             // A held call's program (`too_big`): from 2 on.
             if (noting > 1) {
-                notes.InterlockedMax(20, noting, was);
+                notes.InterlockedMax(20, noting + (doublings << 20), was);
             }
         }
     }
@@ -413,7 +419,54 @@ pub(crate) fn run() -> Option<(u64, usize)> {
 struct Programs {
     tags: std::collections::HashMap<usize, u32>,
     pipelines: Vec<usize>,
-    big: std::collections::HashSet<usize>,
+    /// How often a run's slice is doubled for its groups to fit.
+    big: std::collections::HashMap<usize, u32>,
+}
+
+/// The bits of [`record`]'s `program` that are a program's number; above them
+/// how often the least slice was doubled for the call's.
+const TAG_BITS: u32 = 20;
+
+/// Whether each call of a held run gets a slice of its own size
+/// (`VICTORY_MESH_OWN_SLICES=1`; off by default): the run's least slice,
+/// doubled as often as its program's groups were found to need, 32 MiB at
+/// most, and runs hold as many calls as fit their memory
+/// (`VICTORY_MESH_RUN_MB`). Without it a run with one big program's call in
+/// it gives all its calls 32 MiB and holds six. A program is big from the
+/// first call that did not fit, for good: from 12 calls a frame early in the
+/// night's runs to 677 after 8 minutes in the same place and 1,749 while the
+/// camera moved, where 6,200 calls made 543 runs of 11 instead of ~160 of 23,
+/// each with its three waits for the card (runs seg47-k and mov59-k).
+pub(crate) fn own_slices() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_MESH_OWN_SLICES") {
+        return on && big_slice().is_some();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_OWN_SLICES").is_ok_and(|v| v.trim() == "1") && big_slice().is_some())
+}
+
+/// The slice [`own_slices`] gives a call of `pipeline`, `least` being the
+/// run's, and `fits` whether a direct call's groups go in one (an indirect
+/// one's are known on the card only). `None`: no slice holds them.
+pub(crate) fn slice_for(pipeline: usize, least: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+    let most = big_slice()?.max(least);
+    let known = if ANY_BIG.load(std::sync::atomic::Ordering::Relaxed) {
+        programs(|p| p.big.get(&pipeline).copied().unwrap_or(0))
+    } else {
+        0
+    };
+    (known..=16).map(|d| (least << d).min(most)).find(|&s| fits(s) || s == most).filter(|&s| fits(s))
+}
+
+/// [`record`]'s `program` of a call of `pipeline` whose slice is `slice`,
+/// the least one being `least`.
+pub(crate) fn tag_of(pipeline: usize, slice: u64, least: u64) -> u32 {
+    let tag = tag(pipeline);
+    if tag == 0 || tag >> TAG_BITS != 0 {
+        return 0;
+    }
+    tag | (slice / least.max(1)).max(1).ilog2() << TAG_BITS
 }
 
 static PROGRAMS: std::sync::Mutex<Option<Programs>> = std::sync::Mutex::new(None);
@@ -482,25 +535,28 @@ pub(crate) fn tag(pipeline: usize) -> u32 {
     })
 }
 
-/// The program numbered `tag` had a held call whose groups did not fit (0:
+/// The program a pass told back ([`record`]: its number, and how often the
+/// least slice wants doubling) had a held call whose groups did not fit (0:
 /// none).
-pub(crate) fn too_big(tag: u32) {
-    let Some(at) = tag.checked_sub(2) else {
+pub(crate) fn too_big(told: u32) {
+    let Some(at) = (told & ((1 << TAG_BITS) - 1)).checked_sub(2) else {
         return;
     };
+    let doublings = (told >> TAG_BITS).max(1);
     programs(|p| {
         if let Some(&pipeline) = p.pipelines.get(at as usize)
-            && p.big.insert(pipeline)
+            && p.big.get(&pipeline).is_none_or(|&d| d < doublings)
         {
+            p.big.insert(pipeline, doublings);
             ANY_BIG.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(pipeline = format_args!("{pipeline:#x}"), "a mesh program's groups did not fit a held run's slice: its calls run alone from now on");
+            tracing::info!(pipeline = format_args!("{pipeline:#x}"), doublings, "a mesh program's groups did not fit a held run's slice: its calls run alone from now on");
         }
     });
 }
 
 /// Whether `pipeline`'s calls run alone ([`too_big`]).
 pub(crate) fn is_big(pipeline: usize) -> bool {
-    ANY_BIG.load(std::sync::atomic::Ordering::Relaxed) && programs(|p| p.big.contains(&pipeline))
+    ANY_BIG.load(std::sync::atomic::Ordering::Relaxed) && programs(|p| p.big.contains_key(&pipeline))
 }
 
 /// Bytes of a run's commands per call: the pass's compute command at 0

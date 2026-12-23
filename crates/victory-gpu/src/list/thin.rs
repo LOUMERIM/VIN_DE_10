@@ -139,7 +139,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = spare_words(SpareWords::take).unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -147,6 +147,14 @@ impl Front {
             inner.chunks.push_back(words);
             !std::mem::replace(&mut inner.scheduled, true)
         };
+        if cfg!(feature = "diagnostics") {
+            let now = now_us();
+            let _ = recording.times.first.compare_exchange(0, now, Relaxed, Relaxed);
+            recording.times.closed.store(now, Relaxed);
+            if schedule {
+                recording.times.ready.store(now, Relaxed);
+            }
+        }
         if schedule {
             held(&READY).push_back(recording.clone());
             WORK.notify_one();
@@ -163,8 +171,21 @@ impl Front {
     }
 }
 
-/// Streams' memory to use again.
-static WORDS: Mutex<SpareWords> = Mutex::new(SpareWords::new());
+/// Streams' memory to use again, in shelves: who finds one in use goes to
+/// the next, and does without if all are (the title's recording threads and
+/// ours met at one lock some 8 times a frame with somebody in it who had
+/// lost his core: 3 to 6 ms).
+static WORDS: [Mutex<SpareWords>; SHELVES] = [const { Mutex::new(SpareWords::new()) }; SHELVES];
+const SHELVES: usize = 8;
+
+/// What `with` finds at the first shelf nobody is at that has it.
+fn spare_words<T>(mut with: impl FnMut(&mut SpareWords) -> Option<T>) -> Option<T> {
+    WORDS.iter().find_map(|shelf| match shelf.try_lock() {
+        Ok(mut shelf) => with(&mut shelf),
+        Err(std::sync::TryLockError::Poisoned(shelf)) => with(&mut shelf.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    })
+}
 
 struct SpareWords {
     chunks: Vec<Vec<u64>>,
@@ -182,16 +203,18 @@ impl SpareWords {
         Some(words)
     }
 
-    fn give(&mut self, mut words: Vec<u64>) {
+    /// Keeps the memory of `words` (they are empty then) if there is room.
+    fn give(&mut self, words: &mut Vec<u64>) -> bool {
         let capacity = words.capacity();
-        if self.chunks.len() < MAX_SPARE_CHUNKS
+        let kept = self.chunks.len() < MAX_SPARE_CHUNKS / SHELVES
             && capacity <= 16 * CHUNK
-            && capacity <= MAX_SPARE_WORDS - self.capacity
-        {
+            && capacity <= MAX_SPARE_WORDS / SHELVES - self.capacity;
+        if kept {
             words.clear();
             self.capacity += capacity;
-            self.chunks.push(words);
+            self.chunks.push(std::mem::take(words));
         }
+        kept
     }
 }
 
@@ -217,6 +240,8 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// Diagnostics.
+    times: Times,
     moved: Condvar,
     abandoned: AtomicBool,
 }
@@ -236,12 +261,83 @@ struct Inner {
     closed: bool,
 }
 
+/// Diagnostics: of one recording, in microseconds ([`now_us`]): when words of
+/// it were first handed over, when its last were, when it was translated; how
+/// long that took, how long it waited for a thread since [`Times::ready`] was
+/// noted; and its calls.
+#[derive(Default)]
+struct Times {
+    first: AtomicU64,
+    closed: AtomicU64,
+    done: AtomicU64,
+    busy: AtomicU64,
+    ready: AtomicU64,
+    queued: AtomicU64,
+    calls: AtomicU64,
+    running: AtomicBool,
+}
+
+fn now_us() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// Since the last line of the log, of the recordings translated: by how long
+/// that took (under 1 ms, 1 to 5, 5 to 15, more): how many, microseconds of it,
+/// from the first words handed over until done, from the last until done,
+/// waiting for a thread, calls; and of the ones the line of submissions stood at last the same,
+/// with how long it stood.
+static BY_LENGTH: [[AtomicU64; 6]; 4] = [const { [const { AtomicU64::new(0) }; 6] }; 4];
+static STOOD_AT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The line of submissions stood `us` microseconds at `recordings`, now all
+/// translated: notes the one that was last.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn stood_at(recordings: &[Arc<Recording>], us: u64) {
+    if let Some(r) = recordings.iter().max_by_key(|r| r.times.done.load(Relaxed)) {
+        for (sum, n) in STOOD_AT.iter().zip(r.times.taken().into_iter().chain([us])) {
+            sum.fetch_add(n, Relaxed);
+        }
+    }
+}
+
+impl Times {
+    /// One, translating, first to done, last to done, waiting, calls.
+    fn taken(&self) -> [u64; 6] {
+        let done = self.done.load(Relaxed);
+        [
+            1,
+            self.busy.load(Relaxed),
+            done.saturating_sub(self.first.load(Relaxed)),
+            done.saturating_sub(self.closed.load(Relaxed)),
+            self.queued.load(Relaxed),
+            self.calls.load(Relaxed),
+        ]
+    }
+
+    fn ended(&self) {
+        self.done.store(now_us(), Relaxed);
+        let taken = self.taken();
+        let which = [1_000, 5_000, 15_000].iter().filter(|&&us| taken[1] >= us).count();
+        for (sum, n) in BY_LENGTH[which].iter().zip(taken) {
+            sum.fetch_add(n, Relaxed);
+        }
+    }
+}
+
 impl Recording {
+    /// A thread translates it now (else it waits for one, or is done).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) fn translating(&self) -> bool {
+        self.times.running.load(Relaxed)
+    }
+
     fn new(kind: u32) -> Self {
         Recording {
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
+            times: Times::default(),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
         }
@@ -266,11 +362,16 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        if cfg!(feature = "diagnostics") {
+            self.times.queued.fetch_add(now_us().saturating_sub(self.times.ready.load(Relaxed)), Relaxed);
+            self.times.running.store(true, Relaxed);
+        }
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    self.times.running.store(false, Relaxed);
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
@@ -284,7 +385,15 @@ impl Recording {
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            let us = began.elapsed().as_micros() as u64;
+            STATS[1].fetch_add(us, Relaxed);
+            if cfg!(feature = "diagnostics") {
+                self.times.busy.fetch_add(us, Relaxed);
+                self.times.calls.fetch_add(calls, Relaxed);
+                if closed {
+                    self.times.ended();
+                }
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -317,16 +426,31 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for stream in streams {
-        words.give(stream);
+    let mut streams = streams.into_iter();
+    // (What no shelf has room for is let go here, by no lock.)
+    while let Some(mut words) = streams.next() {
+        spare_words(|shelf| {
+            if !shelf.give(&mut words) {
+                return None;
+            }
+            for mut next in streams.by_ref() {
+                if !shelf.give(&mut next) {
+                    break;
+                }
+            }
+            Some(())
+        });
     }
 }
 
 /// A list of ours, closed, with a host list (one that gave its own up when
 /// it was submitted, `VICTORY_LIST_HOST_LATE=1`, takes one now).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    // (Not in the `if` itself: the lock was then kept while the list took its
+    // host list, with every recording that begins or ends waiting, 14 to 17 ms
+    // a frame of the translating threads.)
+    let back = held(&BACKS).pop();
+    if let Some(back) = back {
         // SAFETY: a list of ours nobody uses.
         let list = unsafe { &mut *(back as *mut List) };
         list.kind = kind;
@@ -370,6 +494,8 @@ fn thread_priority() -> Option<i32> {
 
 fn start() {
     let threads = thread_count();
+    #[cfg(feature = "diagnostics")]
+    let usual = std::thread::available_parallelism().map_or(8, |n| n.get() / 2);
     for i in 0..threads {
         let worker = move || {
             #[cfg(windows)]
@@ -380,16 +506,39 @@ fn start() {
             }
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            #[cfg(all(windows, feature = "diagnostics"))]
+            let mut other_priority = thread_priority().is_some();
             loop {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
+                        // Diagnostics: the threads over the usual number take nothing in the phases without
+                        // them (`crate::ab`; another wakes one of the usual in its place).
+                        #[cfg(feature = "diagnostics")]
+                        if i >= usual && !ready.is_empty() && crate::ab::pick("VICTORY_THIN_THREADS") == Some(false) {
+                            drop(ready);
+                            WORK.notify_one();
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            ready = held(&READY);
+                            continue;
+                        }
                         match ready.pop_front() {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
+                // Diagnostics: this priority and normal while the title runs (`crate::ab`).
+                #[cfg(all(windows, feature = "diagnostics"))]
+                if let Some(on) = crate::ab::pick("VICTORY_THIN_PRIORITY")
+                    && on != other_priority
+                {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                    other_priority = on;
+                    let p = if on { thread_priority().unwrap_or(-1) } else { 0 };
+                    // SAFETY: this thread's own priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), p) };
+                }
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
@@ -422,6 +571,36 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
+    }
+    if cfg!(feature = "diagnostics") {
+        crate::draw::tables_line(frames);
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::quiet::log(frames);
+            crate::ahead::log(frames);
+        }
+        let tell = |s: &[AtomicU64]| {
+            let s: Vec<f64> = s.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+            let each = |i: usize| s[i] / 1000.0 / s[0].max(1.0);
+            let more = s.get(6).map_or(String::new(), |us| format!(", stood at {:.1} ms", us / 1000.0 / frames));
+            format!(
+                "{:.1} ({:.0} calls, {:.2} ms translating, {:.2} from the first words to the end, {:.2} from the last, {:.2} without a thread{more})",
+                s[0] / frames,
+                s[5] / s[0].max(1.0),
+                each(1),
+                each(2),
+                each(3),
+                each(4)
+            )
+        };
+        tracing::info!(
+            "lists translated per frame, each: under 1 ms {}; to 5 ms {}; to 15 ms {}; longer {}; the last of those the line stood at {}",
+            tell(&BY_LENGTH[0]),
+            tell(&BY_LENGTH[1]),
+            tell(&BY_LENGTH[2]),
+            tell(&BY_LENGTH[3]),
+            tell(&STOOD_AT)
+        );
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -976,27 +1155,27 @@ mod tests {
     fn spare_streams_have_a_capacity_ceiling_and_can_be_reused() {
         let mut pool = SpareWords::new();
         let large = 16 * CHUNK;
-        for _ in 0..=MAX_SPARE_WORDS / large {
-            pool.give(Vec::with_capacity(large));
+        for _ in 0..=(MAX_SPARE_WORDS / SHELVES) / large {
+            pool.give(&mut Vec::with_capacity(large));
         }
-        assert_eq!(pool.capacity, MAX_SPARE_WORDS);
-        assert_eq!(pool.chunks.len(), MAX_SPARE_WORDS / large);
+        assert_eq!(pool.capacity, (MAX_SPARE_WORDS / SHELVES));
+        assert_eq!(pool.chunks.len(), (MAX_SPARE_WORDS / SHELVES) / large);
         let mut reused = pool.take().unwrap();
-        assert_eq!(pool.capacity, MAX_SPARE_WORDS - large);
+        assert_eq!(pool.capacity, (MAX_SPARE_WORDS / SHELVES) - large);
         reused.push(42);
-        pool.give(reused);
-        assert_eq!(pool.capacity, MAX_SPARE_WORDS);
+        pool.give(&mut reused);
+        assert_eq!(pool.capacity, (MAX_SPARE_WORDS / SHELVES));
         assert!(pool.take().unwrap().is_empty());
     }
 
     #[test]
     fn spare_streams_keep_room_for_the_usual_chunks() {
         let mut pool = SpareWords::new();
-        for _ in 0..=MAX_SPARE_CHUNKS {
-            pool.give(Vec::with_capacity(CHUNK + 256));
+        for _ in 0..=(MAX_SPARE_CHUNKS / SHELVES) {
+            pool.give(&mut Vec::with_capacity(CHUNK + 256));
         }
-        assert_eq!(pool.chunks.len(), MAX_SPARE_CHUNKS);
-        assert_eq!(pool.capacity, MAX_SPARE_CHUNKS * (CHUNK + 256));
+        assert_eq!(pool.chunks.len(), (MAX_SPARE_CHUNKS / SHELVES));
+        assert_eq!(pool.capacity, (MAX_SPARE_CHUNKS / SHELVES) * (CHUNK + 256));
     }
 
     /// Every method of the tables that records is written down too: what is

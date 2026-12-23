@@ -2583,3 +2583,221 @@ SAVES_FROM de sempre, lotes de 6 × 12 min alternados; fps de 360 a 660 s (`ab.p
   espera 2,2–8,9 ms por quadro. O olhar em paralelo é o grosso (~2 µs de CPU por slot).
 - Rodadas: hot1000-k=20261220-172126, hot0-k=173355, hot250-k=174625, hot250-k2=175853, hot0-k2=181121,
   hot1000-k2=182350, hs200-k=184115, hsb-k=185344, tp1-k=190612, tp1-k2=191841, hsb-k2=193110, hs200-k2=194338.
+
+## 2026-12-20, noite (3): o exe do release v0.2.0
+
+O `victory.exe` do zip `VIN_DE_10-v0.2.0-win64.zip` (compilado da árvore pública `690f7ec`, caminhos trocados), rodado
+de dentro da pasta extraída com o Agility 1.618.5, perfil low novo (escala 0,4 aplicada pelo perfil, D-071), KEYS e
+SAVES_FROM de sempre: `rel020-k` (20261220-203621) **14,20 fps**, a placa 86,2 % ocupada, 1128 draws por quadro, sem erro.
+
+## 2026-12-21/22: duas ondas do console numa do host, a thread que envia, os planos por lista e as constantes lidas no lugar
+
+Tudo na cena de sempre (KEYS e SAVES_FROM iguais), escala 0,4, base `fx1-k` (20261221-205514): **13,99 fps**, a thread de
+envio trabalha 64,7 ms por quadro, a placa parada 10,8 ms. As rodadas `ab-*` alternam as chaves de 8 em 8 s na mesma partida
+(`VICTORY_AB`), a partir de 170 s; o número é a diferença do quadro com a chave ligada (ms; entre parênteses o erro).
+
+| Rodada | Chave | Média | Mediana |
+|---|---|---|---|
+| `ab-send-k` 20261221-224037 | `VICTORY_SEND_ASIDE` | −2,89 (±2,67) | **−1,66 (±0,83)** |
+| `ab-send-k` | `VICTORY_WAVE_PAIRS` | −2,44 (±2,87) | **−1,26 (±1,06)** |
+| `ab-srt-k` 20261221-225305 | `VICTORY_SEND_ASIDE` | −1,79 (±1,13) | **−2,13 (±0,57)** |
+| `ab-srt-k` | `VICTORY_PORT_RT` | +0,04 (±1,40) | +0,28 (±0,59) |
+| `ab-lhw-k` 20261221-221539 | `VICTORY_LANE_CORE` | +1,79 (±1,14) | +1,98 (±0,36), perde |
+| `ab-lhw-k` | `VICTORY_HELPERS_ABOVE` | −0,19 (±1,19) | −0,37 (±0,43) |
+| `ab-ugj-k` 20261221-222808 | `VICTORY_JOIN_BARRIERS` | −1,85 (±1,30) | −1,16 (±0,88) |
+| `ab-ahead2-k` 20261221-231727 | `VICTORY_PRESENT_ASIDE` | −3,16 (±1,82) | **−0,89 (±0,58)** |
+| `ab-ahead2-k` | `VICTORY_PREPARE_AHEAD`, esperando a outra thread | +3,59 (±1,08) | +3,07 (±0,39), perde |
+| `ab-ahead3-k` 20261221-233145 | `VICTORY_PREPARE_AHEAD`, sem esperar | −1,19 (±2,02) | +0,20 (±0,73) |
+| `ab-ahead3-k` | `VICTORY_UP_QUEUE`, com o envio à parte | −4,69 (±3,20) | **−1,98 (±1,06)** |
+
+- **Duas ondas de 32 numa de 64** (`VICTORY_WAVE_PAIRS=1`): os trechos do jogo na placa caem de 49,6 para 44,6 ms por
+  quadro; a sombra das lâmpadas (`22f49712`) de 5,82 para 3,00 ms.
+- **A thread adiantada travou** na primeira rodada (`ab-ahead-k`): ela esperava as threads `wide`, pegou delas um serviço
+  da thread de envio sobre a cópia cujo lock ela mesma segurava. Ela agora copia sozinha (`shadow.rs`, `is_ahead_here`).
+- **Por que adiantar não aparecia no quadro:** com a thread de envio mais à frente, ela passa a esperar os voos por "o
+  que uma cópia no lugar escreve": 0,4–0,6 vezes por quadro, 5–12 ms. É um constant buffer (0x230 ou 0xd0 bytes) lido na
+  CPU atrás de uma cópia no lugar da **mesma lista**, cuja origem os voos escrevem.
+- **As constantes lidas no lugar** (`VICTORY_PORT_CBV=1` + `VICTORY_PORT_CBV_COPIES=1`, o PR avatarmanz#363 de Robin
+  Snyders, aqui só com cópias que já existem na memória da placa): ~10 150 constant buffers de tabela por quadro (3,5 MB)
+  deixam de ser copiados no envio, ~910 continuam (sem cópia). Em `ab-cbv-k` (20261222-000435, depois dos 480 s, 14 pares):
+  **a thread de envio trabalha 16,7 ms (±0,9) a menos por quadro**, espera a placa 6,8 ms a menos, os passos das listas
+  −7,6 ms; o quadro só −1,3 ms (±1,1): outra coisa segura agora (a tradução das listas: ~350 ms de CPU por quadro em 6
+  threads, a CPU inteira ~600–700 ms por quadro).
+- A troca refaz a tradução de todos os shaders: duas partidas com pipelines sendo feitos (3 fps até ~470 s da segunda).
+
+**De madrugada (22/12), partidas quentes, fases a partir de ~170 s (65–68 fases):**
+
+| Rodada | Chave | Média | Mediana |
+|---|---|---|---|
+| `ab-cbv2-k` 20261222-001725 | `VICTORY_PORT_CBV_COPIES` | −0,82 (±0,45) | −0,22 (±0,25) |
+| `ab-cbv2-k` | `VICTORY_PREPARE_AHEAD` | +1,21 (±0,48) | +1,04 (±0,30), perde |
+| `ab-sfj-k` 20261222-004423 | `VICTORY_SUBMIT_FRAMES` 2 contra 1 | +0,08 (±0,43) | +0,38 (±0,16) |
+| `ab-sfj-k` | `VICTORY_GROUP_WAITS` | −0,12 (±0,47) | +0,02 (±0,21) |
+| `ab-sfj-k` | `VICTORY_JOIN_BARRIERS` | −0,22 (±0,39) | **−0,26 (±0,18)** |
+| `ab-tsc-k` 20261222-011326 | `VICTORY_THIN_PRIORITY=-1` | +3,46 (±0,38) | +2,77 (±0,33), perde |
+| `ab-tsc-k` | `VICTORY_STORE_BESIDE` | **−1,58 (±0,56)** | −0,56 (±0,39) |
+| `ab-tsc-k` | `VICTORY_COPY_BESIDE` | −0,46 (±0,39) | −0,37 (±0,39) |
+| `ab-tup-k` 20261222-012755 | `VICTORY_THIN_PRIORITY=1` | +2,23 (±1,00) | +1,93 (±0,33), perde |
+| `ab-tup-k` | `VICTORY_THIN_THREADS` 8 contra 6 | −1,53 (±2,16) | +1,36 (±0,32) |
+| `ab-tbrk2-k` 20261222-015602 | `VICTORY_TABLE_BATCH` | **−1,48 (±0,36)** | −1,65 (±0,35) |
+| `ab-tbrk2-k` | `VICTORY_READY_KEYS` | **−2,89 (±0,47)** | −2,86 (±0,34) |
+| `ab-gprp-k` 20261222-022101 | `VICTORY_GUARD_PATIENT` | +4,56 (±6,22) | +0,94 (±1,48), sem ganho |
+| `ab-gprp-k` | `VICTORY_RECORDERS_PRIORITY` | −6,84 (±7,25) | −0,96 (±1,67), sem prova |
+| `ab-quiet-k` 20261222-024600 | `VICTORY_QUIET_WAIT` | −0,36 (±0,27) | **−0,31 (±0,20)** |
+| `ab-quiet-k` | `VICTORY_RELAY_FIRST` | +0,06 (±0,31) | +0,18 (±0,24) |
+| `ab-quiet-k` | `VICTORY_TELL_FIRST` | +0,19 (±0,34) | −0,15 (±0,27) |
+
+- **Tabelas numa chamada só** (`VICTORY_TABLE_BATCH`: os descritores de uma tabela copiados de uma vez, as constantes
+  escritas num heap da lista) e **o que os desenhos leem visto de novo só quando a textura mudou** (`VICTORY_READY_KEYS`)
+  tiram 19,5 e 33 ms de CPU das threads de lista por quadro. Com as duas: 71,8 → **68,1 ms** (14,7 fps) na mesma partida.
+- **As tabelas não se repetem entre quadros** (`VICTORY_TABLES_SEEN=1`): de ~10 500 por quadro só ~25 são iguais no mesmo
+  lugar; os endereços do anel de constantes mudam sempre. Guardar tabelas de um quadro para o outro não serve.
+- **O quadro da placa**, sem nada que a segure: 17 envios seguidos, ~51–53 ms. Só com menos trabalho dela passa de 19 fps.
+- **As threads do título esperam 17,8 ms por quadro pelo lock das guardas** (20 esperas), que fica segurado sozinho só
+  ~0,1 ms: quem o quer sozinho espera atrás de quem está num `VirtualProtect` lento, e todos os outros atrás dele.
+- **A espera do quadro do título.** Uma thread dele espera a placa uma vez por quadro (20–47 ms) olhando o valor da cerca
+  na memória com `MWAITX` e `Sleep(0)`: meio núcleo, ~31 ms de CPU por quadro. `VICTORY_QUIET_WAIT=1` faz esse `Sleep(0)`
+  esperar parado: −12 ms de CPU do processo por quadro, −0,3 ms de quadro. O título espera a placa acabar o quadro de dois
+  atrás antes de gravar o próximo: com dois quadros a caminho, gravar + traduzir + enviar + desenhar (~105 ms) dá ~52 ms por
+  quadro só quando nada atrasa; na prática um quadro sai em ~55 ms e o seguinte em ~80.
+- **`PORT_CBV` não custa tempo na placa:** `segcbv-k` (20261222-020832) 55,2 ms em trechos, `segnocbv-k` (20261222-023330)
+  56,1 ms; os 44,9 ms de `segfx-k` eram sem as chaves da noite: falta achar qual delas sobe as rodadas de mesh de 8 para
+  11–12 ms.
+- **As travas das threads de lista:** 66–73 ms de espera por quadro nas 6 (28 delas já acordadas, sem núcleo): a fila de
+  texturas do heap 12–26, `texture_at` 8–13, as vagas dinâmicas 3–8, as formas das vistas 2–8, a memória dos fluxos 3–6.
+
+## 2026-12-22 (madrugada): o título avisado um quadro antes (`VICTORY_TELL_AHEAD`), e por que ele caía
+
+**O que segurava o quadro.** Uma thread do título (a que grava o desenho) espera a placa acabar o quadro de dois atrás
+**depois** de as gravadoras terminarem; só então solta a thread principal, que troca os heaps do quadro e começa o próximo.
+Gravar, traduzir, enviar e desenhar ficavam em fila: 65–68 ms por quadro com a placa parada parte dele. Com
+`VICTORY_TELL_AHEAD=1` o título ouve um quadro antes que a placa acabou; o que ele poderia ler ou sobrescrever antes da hora
+fica por nossa conta.
+
+- **`tl17-k`** (20261222-030944, 12 min): **16,3–17,4 fps, 58–59 ms por quadro**, contra 15,1–15,3 em `tl16-k` (mesma
+  noite, sem a chave). O preço: até um quadro a mais entre o controle e a tela. Quem segura agora é a thread de envio
+  (46,5 ms de trabalho e 9,5 de espera dentro de 56), depois a placa (43,7 ms em trechos, `segab-k`).
+- **A placa removida** (`tl21-k`): vagas do heap de descritores refeitas enquanto desenhos na placa ainda as liam no lugar.
+  Agora são mostradas depois do pouso (`descriptor.rs`, `show_after_landing`).
+- **O jogo caía 1 a 5 min depois** (nove partidas), cada vez num lugar: um índice ou um ponteiro com lixo. A causa são os
+  bytes da placa: eles pousam na memória do título **depois** de ele ter ouvido que o quadro acabou, e nessa hora ele já
+  reaproveitou o pedaço. O que se vê em `tl26-k`: contagens de 2 bytes da placa indo por cima de ponteiros do heap do
+  próprio título, 0,1 a 2 vezes por quadro, até 6 KiB num quadro. No console os bytes chegam antes do aviso, e o que o
+  título escreve depois fica por cima.
+- **A cura** (`ahead/newer.rs`): enquanto houver envio avisado antes e não pousado, onde a memória do título não tem nem o
+  que o trabalho da placa começou lendo nem o que ela escreveu, quem vale é o título (blocos de 256 bytes, dentro da
+  página). Com ela, `ab-wo2-k` (20261222-044909) foi os 12 min sem cair.
+- **Fechar as páginas até o pouso** (`ahead/hold.rs`, `VICTORY_TELL_HOLD=1`, desligado) não curava e custa caro: o título
+  fica parado 10–13 ms por quadro e o `GetWriteWatch` sobre as vizinhas passa de 7 para 25–97 ms (`tl23-k`, `ab-wo2-k`:
+  7 e 12–13 fps).
+- Com a chave ligada e as páginas fechadas (`ab-wo2-k`, 250 s em diante): `VICTORY_WIDE_OWN` +0,6 (±0,5) ms de mediana,
+  `VICTORY_PREPARE_AHEAD` +0,8 (±0,6), `VICTORY_LIST_PLAN` +1,9 (±1,4).
+
+**A memória da placa decide o fps de uma partida para a outra** (22/12, 05:40). Com as mesmas chaves, a placa termina com 7,06
+a 8,35 GB em uso de um orçamento de 7,37 GB: as partidas de 17 fps (`tl17-k`, `tl26-k`) ficaram em 7,16–7,20 GB; `ab-wo2-k`
+(8,33 GB) deu 9–13 fps, `ab-gp3-k` (7,53 GB) 9–15, `tl16-k` (7,67 GB) 15,2. O que muda são as **janelas de memória do título
+na placa** (`VICTORY_CARD_WINDOWS_MB=3584`, que só para em 80 % do orçamento, conforme a ordem em que chegam): 1 252 e 1 324 MB
+nas rápidas, 1 936 MB na mais lenta. As texturas são as mesmas (1,85–1,96 GB). Também: o ganho do aviso adiantado medido
+entre `tl16-k` e `tl17-k` tem uma parte disto.
+
+**O aviso adiantado deixava as texturas nos níveis baixos, e o motivo** (22/12, 05:40–07:45). Com `VICTORY_TELL_AHEAD=1` desde
+o começo, a imagem parava com a camisa vermelha, sem a tela de arame na janela e com os papéis da parede lisos
+(`cap-new28-k`, `cap-new32-k`). Ligando e desligando as chaves a cada 10 s (`pic-ab1-k`) ela fica igual à antiga, porque
+metade do tempo o aviso está desligado; com tudo ligado menos ele, também (`cap-notell-k`). Um descritor que o título regrava
+enquanto um draw da placa ainda o lê é mostrado depois; na hora de mostrar, a pergunta era feita de novo, e quem é lido todo
+quadro era adiado em toda submissão, para sempre. Mostrado na hora certa (`mirror_when`, `cap-new35-k`), contra a imagem
+antiga: contraste da tela de arame 0,0119 (antiga 0,0119; com o defeito 0,016 ou 0,05), gola 0,24–0,49 (antiga ~0,36).
+
+**A segunda queda com o aviso adiantado** (`nodred2-k`, aos 6 min; causa provável, não reproduzida). Uma submissão do quadro do
+meio punha os bytes novos do título na cópia em memória do PC antes de os shaders do quadro avisado rodarem; a volta deles
+passava por cima. Agora esses trechos são anotados (`Shadow::early`) e devolvidos. Desde então nenhuma queda em
+`ab-guard-k` e `cap-new32-k` (12 min cada), mas o contador da devolução ficou em 0 nas duas: o caso não apareceu.
+
+**Comparações dentro da rodada, 22/12** (média / mediana em ms com a chave ligada): `ab-gp3-k` `GUARD_PATIENT` +4,05 / +0,36,
+`LISTS_ASIDE` −1,09 / −0,79, `WIDE_THREADS=5` +3,05 / −1,54; `ab-guard-k` `GUARD_OPENED` −0,27 / +0,06, `GUARD_LET` +0,21 / +0,08.
+As esperas pela trava dos guardas (48–60 ms por quadro somando as threads) não estão no caminho do quadro.
+
+**Janelas a 1280 MB e o DRED** (22/12). `w1280-k`: 16,6–17,3 fps, placa em 6,92 GB. Sem o DRED (`VICTORY_D3D12_DRED=''`):
+`nodred2-k` 17,0–18,2, `mv29-k` 16,9–18,0.
+
+**Onde a thread de envio gasta o quadro** (`tl26-k`, `mv29-k`: 55,8 de 58,9 ms preparando). Por quadro: atualizações na frente dos
+passos 17,4 ms, passos das listas 11,5, últimas atualizações 6,7, cópias na memória da placa 6,3, perguntas ao registro de
+escritas 6,0, bytes do título sob escritas em voo 4,2. Cada rodada de atualizações dura o que dura a mais longa, quase sempre a
+cópia do heap de 174 MB (1,3 ms, 11,3 vezes por quadro).
+
+### 22/12, manhã: o passe que levava 43 ms, e a memória das janelas
+
+| Rodada | O que | Resultado |
+|---|---|---|
+| `ab-fs-k` (next37) | A/B: `FRONT_ALL` / `FRONT_BESIDE` / `SEND_SPARE_MB` 192 contra 64 | +0,06 (±0,25) / +0,25 (±0,39) / **−0,96 ms (±0,33)**; 17,4–18,5 fps, placa em 6,5 GB com `CARD_WINDOWS_MB=896` |
+| `segw-k` | `CARD_WINDOWS_MB=1536` | placa em 7,5 GB, acima do orçamento: 11–16 fps |
+| `seg38-k`, `seggr-k`, `trail42-k` | stamps por trecho | `5ed77e9e` (sondas de luz, normal 0,1 ms) com 20 ms por quadro em média: eventos de 43 ms, sempre iguais, sem relação com o número de grupos (20 a 2 000) |
+| `argw2-k` | `VICTORY_WATCH_INDIRECT` + `_VIEW=640+1416` | os grupos e a constante estavam certos na memória: o errado era o descritor por onde o shader a lê |
+| `trail43-k` (next43) | tabelas de até 1 024 descritores feitas de novo (D-075) | `5ed77e9e` em 0,1 ms o tempo todo, 16,5–17,4 fps **com** os stamps ligados; tabelas refeitas 690 → 2 000 por quadro |
+
+A placa por quadro nessa cena, sem o passe errado: 43,6 ms em trechos do título (grupos de mesh 9,5; `34fb51b8` 2,95; `22f49712`
+2,76; `643101624`/`f758c2f8` 1,84), 2,9 em folgas dentro das listas, 2,6 em listas nossas, ~6 em barreiras entre elas.
+
+### 22/12, de manhã à tarde: 19 fps, e a queda do aviso adiantado vista no ato
+
+| Rodada | O que | Resultado |
+|---|---|---|
+| `ab-jq-k` | A/B: `JOIN_QUEUES`; `WRITTEN_ONLY` com `FRONT_ALL` | −2,38 ms (±0,38); −2,31 ms (±0,44) |
+| `ab-us-k` (52 fases) | A/B: `UNDER_ASIDE`; `LATE_WAIT_LISTS=512`; `SWEEP_EVERY=6000` | −0,59 (±0,59); −0,74 (±0,71); −0,33 (±0,63) |
+| `stab47-a` (next47, LTO) | todas ligadas, `LATE_KEEP=1`, com o trail | 40 min sem queda, 52,0 ms = 19,2 fps em média |
+| `seg47-k` | stamps por trecho | 44,3 ms em trechos do título; `RaytracingResolve` em trechos de 1,77 e 1,14 ms |
+| `ab-rr-k` | A/B: sem os 378 programas `CS_RaytracingResolve_*`, com capturas | −0,58 ms (±0,68); medidas de imagem iguais (543 e 531 quadros) |
+| `rr47-k` (next47) | sem eles a rodada toda, 10 min | 50,4 ms = 19,8 fps (330–600 s; `stab47-a` no mesmo trecho: 51,8 ms, com o trail e 6 % mais draws) |
+
+**A queda, com o que a placa entrega atrasado de propósito (`VICTORY_LAND_SLOW`), que alarga o intervalo entre o aviso e o pouso:**
+
+| Rodada | `LATE_KEEP` | Atraso | Resultado |
+|---|---|---|---|
+| `slow48-n1` (next48) | não | 15 ms | **caiu** aos 1233 s em `+0x4e9b4b2`; 45 ms antes, bytes da placa postos na memória por quadro em uso |
+| `slow60-n1` (next48) | não | 60 ms | **caiu** aos 548 s em `+0x4e9b54a`; o valor em que tropeçou fora posto pelo nosso pouso 295 ms antes |
+| `slow60-n2` (next49) | não | 60 ms | não caiu em ~21 min (cortada por mim) |
+| `slow60-k1` (next49) | sim | 60 ms | não serve: aos 276 s a memória compartilhada passou do teto (7,65 de 7,46 GB) e uma lista não fechou; um build meu corria ao lado |
+| `slow60-k2` (next52, `play.ps1` da tarde) | sim, 1ª versão | 60 ms | **caiu** aos 678 s em `+0x4e9b54a`: a tabela da placa sobre a nota em `…ffe8`, posta 333 ms antes |
+| `slow60-n3` (next52) | não | 60 ms | cortada por mim aos 378 s |
+| `slow60-p1` (next53) | bloco inteiro, também após preparar | 60 ms | cortada aos ~9 min: 140–240 páginas da placa fora por quadro, os zeros dela trocados pelos valores velhos do título |
+| `slow60-q1` (next54) | entre trechos + nota se escrita desde o aviso | 60 ms | **caiu** aos 645 s em `+0x4e9b4b2`: 12 bytes da placa sobre a nota, posta 132 ms antes |
+| `slow60-r1` (next55) | nota sempre, reconhecida com folga demais | 60 ms | cortada aos ~8 min: 3 154 "notas" que eram um buffer da placa (`0 0 0 7fff 7fff 7fff`) |
+| `slow60-s1` (next56) | só a nota, sempre | 60 ms | **40 min sem queda**; aos ~23 min a placa ia pôr a tabela sobre uma nota, que ficou |
+| `slow60-t1` (next57, LTO) | a nota e, contado, o que entra antes dela | 60 ms | cortada aos ~10 min: 49 páginas vivas do heap receberam bytes da placa sem tocar na nota; 5 de 40 sem aviso adiantado |
+| `slow60-u1` (next58, LTO) | **a versão final:** a página inteira | 60 ms | **40 min sem queda**: 2 notas e mais 180 páginas do heap guardadas; 8 dos 42 casos registrados sem aviso adiantado |
+
+**O exe final, com o `play.ps1` como vai sair:**
+
+| Rodada | O que | Resultado |
+|---|---|---|
+| `fin51-k` (next51, LTO) | tudo ligado pelo `play.ps1`, sem estresse | **caiu** aos ~955 s dentro do driver da AMD: um registro de sampler num heap de views (D-080), não o aviso adiantado |
+| `cap52-k` (next52) | o mesmo, com capturas no mundo | imagem limpa (as mesmas medidas de antes) |
+| `fin52-k`, `fin52-d60` (next52, LTO) | com o conserto do D-080 | `fin52-d60`: **40 min sem queda**; o aviso de registro trocado não apareceu |
+
+**Por segundo, a mediana foi de 19,8 fps de manhã (`stab47-a`, `rr47-k`) para 18,9–19,0 à tarde, com o exe novo e com o antigo**
+(`fin52-d60`, `rep47-k`), então não é o código. À tarde, com o PC sozinho, a placa parava ~0,5 s a cada 6 s e ~2,5 s a cada 42 s (o consumo dela cai
+junto, com o clock cheio e 62 °C; o `Present` passa de 8 para 62 ms). O monitor não respondia ao DDC: a suspeita, não
+provada, é a saída de vídeo com o monitor desligado. As médias dessas rodadas (~15,8–17,8 fps) não valem como medida.
+O medidor de memória com a varredura funda a cada 10 s (`VICTORY_MEMWATCH_DEEP`, o padrão) tira ~1 s de quadros a cada 10 s:
+nas rodadas medidas, usar 60.
+
+## 2026-12-22, noite: a memória em movimento, as pausas de fora e 20 fps parado
+
+| Rodada | O que | Resultado |
+|---|---|---|
+| `mov58-k` (next58) | movimento da câmera e do personagem a partir de 300 s | caiu aos ~500 s por falta de memória compartilhada (7 597 de 7 463 MB) |
+| banco `lists_and_their_allocators` | alocadores de comando na RX 580 | 1,00 MB de memória compartilhada e 1,1 ms cada, com qualquer conteúdo; 16 listas por alocador: 0,06 MB por lista |
+| `mov59-k` (next59) | `VICTORY_SHARED_ALLOCATORS=16`, movimento | sem queda (~1 090 s, cortada por mim); compartilhada 5 982 → 4 671 MB; 19,1 parado, 15,9–18,0 andando, 13,4–14,5 na região nova |
+| `ab-slices-k` (next60) | A/B `VICTORY_MESH_OWN_SLICES`, movimento | rodadas de mesh 274 → 184 por quadro; −1,30 ms (±0,53) entre fases vizinhas |
+| `win1m-k` (next60) | janelas em grade de 1 MB e só da ponta | −0,5 GB; caiu aos 265 s; descartada |
+| `mov61-k` (next61) | as duas primeiras no perfil, listas ociosas não soltas | 19,0 parado, 16,6 andando; varredura de listas 20–98 ms → 0; sem queda até ~1 030 s (cortada) |
+| `ab63-k` | A/B `VICTORY_LAST_NOTES`, `VICTORY_HELPERS_ABOVE` | −0,48 (±0,23), **−0,83 ms (±0,23)** |
+| `ab64-k` | A/B `LAST_NOTES`, `REFRESH_SORTED`, `LANE_PRIORITY` 15 | medianas −0,16 / −0,21 / **+2,85** (±0,42) |
+| `ab65-k` | A/B `VICTORY_PLAN_UNION`, `VICTORY_TEXTURES_KEPT` | médias −0,36 / **−1,09 ms** (±0,26); **20,06 fps de média parado** |
+| `ab66-k` | A/B `VICTORY_SPLIT_SEND` | +0,99 ms (±0,48), perde |
+| **`mov67-k`** (next67, LTO, `play.ps1` como sai) | **40 min com movimento desde os 300 s** | **sem queda**; 19,7 fps parado (180–300 s; 20,4 pela média por segundo); 18,9 e 18,3 andando (480–720 s; de 300 a 480 s mediana 17,7, com paradas de 1–2 s); 6,4 na troca de região (720–840 s); 15,0–16,3 depois (~1 600 desenhos); compartilhada até 6,55 de 7,46 GB |
+
+**As pausas de ~0,6 s a cada 6 s são de fora do jogo.** Existem em todas as rodadas de 14:17 a 19:28 e de 21:27 a ~22:15 e em
+nenhuma entre 20:05 e 21:20 nem depois das 22:16, com exes diferentes dos dois lados; enquanto duram, o próprio compositor do
+Windows para 570–600 ms (`DwmFlush`). A linha do A/B agora traz, por fase, o tempo da thread de envio, das atualizações de
+cópias e da placa sem trabalho.

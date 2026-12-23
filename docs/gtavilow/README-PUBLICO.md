@@ -20,6 +20,7 @@ shader, captura de tela ou screenshot entra neste repositório. O `cargo xtask p
 ## Como usar o release
 
 Cada release traz um zip com o `victory.exe` compilado e os scripts, no layout que o `scripts\play.ps1` espera.
+A v0.3.0 precisa de um processador com AVX2 (o próprio jogo já pede).
 1. Extraia o zip numa pasta sua (fora da pasta do jogo).
 2. Baixe o Agility SDK **1.618.5** da Microsoft: o pacote `Microsoft.Direct3D.D3D12` versão 1.618.5 no nuget.org (o
    `.nupkg` é um zip). Copie `D3D12Core.dll` e `d3d12SDKLayers.dll` de `build\native\bin\x64` para
@@ -35,15 +36,26 @@ jogo. Opções com `-More @{ NOME = 'valor' }` no `play.ps1`:
 - `VICTORY_CROWD = '0.5'` e `VICTORY_TRAFFIC = '0.5'`: metade das pessoas e dos carros (+4 %).
 - `VICTORY_SKIP_SHADOW_MESH = '1'`: sem as sombras distantes do cenário (+1 a +4 %).
 
-## Onde estamos (20/12/2026)
+## Onde estamos (22/12/2026)
 
-Média de fps no mundo, de 6 a 11 minutos depois da carga, sempre em rodadas alternadas no mesmo período:
+Média de fps no mundo, parado na primeira cena jogável:
 
-| Configuração | fps no mundo |
+| Versão, perfil low (escala 0,4) | fps no mundo |
 |---|---|
-| **Perfil low** (escala 0,4, o padrão do v0.2.0) | **~14,2** |
-| Perfil low com `VICTORY_RENDER_SCALE=0.5` | ~13,4–14,0 |
-| Tudo no mínimo, escala 0,33 e os dois passes mais pesados desligados (só para medir o teto) | 14,9 |
+| v0.2.0 (20/12) | ~14,2 |
+| **v0.3.0** | **~20** |
+
+Parado, a v0.3.0 dá 19,7 fps pela média do tempo de quadro e 20,4 pela média dos fps de cada segundo (de 3 a 5 minutos
+depois de abrir).
+
+**Andando ela ainda cai.** Numa rodada de 40 minutos, com o personagem e a câmera em movimento a partir do 5º minuto, sem
+queda do jogo:
+
+| Trecho | fps |
+|---|---|
+| Andando na primeira região | ~18–19, com paradas curtas de 1–2 s |
+| Troca de região | ~1 minuto a 2–13 |
+| Andando depois dela (~1 600 desenhos por quadro) | ~15–16 |
 
 O caminho até aqui:
 
@@ -59,12 +71,18 @@ O caminho até aqui:
 | 19–20/12 | a comparação das cópias só onde o heap grande mudou, o fill do anel de constantes sem esvaziar a placa, os allocators das listas fora da thread de envio | +2,4 % |
 | 20/12 | os programas de mesh grandes nas rodadas seguradas | a placa −2 ms por quadro |
 | 20/12 | **v0.2.0**: escala 0,4 no perfil low | +6 % (~14,2 fps) |
+| 21–22/12 | duas ondas de 32 lanes do console numa de 64 da placa; uploads, present e listas em threads próprias; tabelas de descritores copiadas de uma vez | −2,4, −4,7, −3,2, −1,8 e −1,5 ms por quadro |
+| 22/12 | o jogo avisado um quadro antes, para gravar o próximo enquanto a placa desenha (até um quadro a mais entre o controle e a tela) | 58–59 ms por quadro contra 65–68 |
+| 22/12 | uma preparação para todas as filas do jogo; só o que um passo escreveu é atualizado de novo | −2,4 e −2,3 ms por quadro |
+| 22/12 | os alocadores de comando divididos entre 16 listas: o fim das quedas por memória ao andar pelo mundo | −1,3 GB de memória compartilhada |
+| 22/12 | a fatia de cada programa de mesh do tamanho dele: 274 → 184 grupos por quadro | −1,3 ms por quadro |
+| 22/12 | as threads que ajudam a de envio com a mesma prioridade dela; as cópias percorridas uma vez, não três; só as texturas escritas conferidas de novo | −0,8, −0,4 e −1,1 ms por quadro |
+| 22/12 | **v0.3.0**: tudo isso no perfil low, e o exe com LTO e AVX2 | ~20 fps |
 
-- **A placa é o muro.** De dia ela fica 88–92 % ocupada, e mesmo com tudo no mínimo trabalha ~53 ms por quadro. Cortes de
-  CPU (medidos: menos proteções de página, prioridade das threads de lista) diminuem as esperas, mas não sobem o fps.
+- **A placa é o muro.** Ela tem ~47 ms de trabalho por quadro e fica só ~3 ms por quadro parada.
 - **A maior parte da placa é do jogo:** o fallback de mesh por compute e uns 20 programas pesados. O nosso trabalho na
   placa soma ~4,8 ms por quadro.
-- **Para 20 fps** a placa precisa cair ~25 % e a thread que envia o trabalho ~30 %.
+- **Para 30 fps** o trabalho da placa tem de cair ~30 %.
 - **Memória:** o jogo reserva ~18,4 GB num PC de 16 GB. Use um pagefile grande no SSD.
 - **Jogue com o jogo sozinho na tela.** Com outra janela por cima, o Windows compõe a tela, e cada quadro perde ~14 ms
   (−9 % de fps).
@@ -110,12 +128,11 @@ As decisões estão em [DECISIONS.md](docs/gtavilow/DECISIONS.md) e as medidas e
 
 | O que | Ganho esperado | Custo |
 |---|---|---|
-| As sombras das lâmpadas rodam com 1 onda por SIMD (240–256 registradores): baixar os registradores na tradução | incerto, na placa | alto |
-| A placa parada atrás da thread de envio depois de cada leitura de memória do jogo (9–12 ms por quadro de espera) | alguns ms de placa | médio |
+| As comparações das nossas cópias numa fila de compute própria | ~1,5–2 ms de placa | alto |
 | Mais orçamento de placa para texturas (~1,1 GB sem uso) | imagem, não fps | baixo |
 | Fila de compute (async compute): a GCN tem 4 ACEs paradas | incerto | alto |
 
-**O que já foi medido e não rende** (para ninguém refazer): build com LTO e AVX2, tearing, `Present` numa thread própria,
+**O que já foi medido e não rende** (para ninguém refazer): tearing,
 floats subnormais zerados, envio de submissões por partes, os renderer ports 2 e RT, menos barreiras do título,
 registradores contados no RGA, `VICTORY_SHADER_OPT=127`, mesh como vertex shader, teste de profundidade antes do shader,
 grupos de mesh maiores, o write watch sem o reset do kernel, menos proteções de página, prioridade das threads de lista.
@@ -159,8 +176,9 @@ Projeto de fãs, sem ligação com a Rockstar Games, a Take-Two Interactive ou a
 VIN_DE_10 is a fork of VIctory, the compatibility layer that runs the Xbox Series title on Windows.
 - **Target:** an RX 580 8 GB (Polaris, no mesh shaders), a Ryzen 5 4500 and 16 GB of RAM on Windows 10.
 - **Goals:** 20 fps in the open world on the low profile, then 30.
-- **Today (v0.2.0):** ~14.2 fps on the low profile, which now draws the world at a 0.4 render scale (~13.4–14.0 at 0.5).
-  The GPU is the wall: 88–92 % busy, ~53 ms of work a frame even with everything at minimum.
+- **Today (v0.3.0):** ~20 fps on the low profile, standing in the first playable scene (0.4 render scale; ~14.2 in v0.2.0).
+  Walking around it drops to ~18–19, to 2–13 for about a minute when the region changes, and ~15–16 after that; 40 minutes
+  of it ran without a crash. The GPU is the wall. The exe needs a CPU with AVX2.
 - **Releases:** a zip with `victory.exe` and the scripts. Add the Agility SDK 1.618.5 (`D3D12Core.dll` and
   `d3d12SDKLayers.dll` from the `Microsoft.Direct3D.D3D12` 1.618.5 NuGet package) under `.local\agility\1.618.5\`, then run
   `scripts\play.ps1 -Exe <your copy's game_scarlett_master.exe> -Profile low`.

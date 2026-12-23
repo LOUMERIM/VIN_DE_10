@@ -504,6 +504,22 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    if let Some(tell) = AT_UNHANDLED.get() {
+        // SAFETY: the caller's: the faulting thread's context.
+        let c = unsafe { &*(*info).ContextRecord };
+        let r = [c.Rcx, c.Rax, c.Rdx, c.Rbx, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15];
+        tell(&r.map(|r| r as usize));
+    }
+}
+
+/// Called at an unhandled exception, after its report, with the registers of
+/// the thread that ends the process.
+static AT_UNHANDLED: std::sync::OnceLock<fn(&[usize])> = std::sync::OnceLock::new();
+
+/// Has `tell` called with the registers when the process is about to end in
+/// an exception (the first one given stays).
+pub fn at_unhandled(tell: fn(&[usize])) {
+    let _ = AT_UNHANDLED.set(tell);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

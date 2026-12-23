@@ -118,7 +118,7 @@ struct Sums {
     lost: u64,
     /// By pipeline: direct dispatches and the groups they asked for
     /// ([`note_groups`]).
-    groups: HashMap<usize, (u64, u64)>,
+    groups: HashMap<usize, (u64, u64, u64)>,
 }
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
@@ -242,18 +242,62 @@ struct SegSums {
     /// The prologues by the first work after them ([`PROLOGUE_FIRST`]):
     /// how many, their ticks.
     prologue_by_first: HashMap<usize, (u64, u64)>,
+    /// Every window read since the last line, by the card's own clock:
+    /// start, end, what it began and ended with ([`Told`]). What lies between
+    /// them is in no window ([`holes`]).
+    windows: Vec<(u64, u64, Told, Told)>,
+}
+
+/// What a window of the card's time is, for the time between windows: a
+/// pipeline (as the sums name them), a gap inside a list, a list's start, or
+/// a part of a list of ours ([`PRELUDE_PARTS`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Told {
+    Work(usize),
+    Gap,
+    Start,
+    Ours(usize),
+}
+
+/// The card's time between `windows` (sorted here by their start), by what
+/// ended before it and what began after it: how many holes, their ticks. Holes
+/// of `idle` ticks or more, the card without work rather than between two
+/// works, are summed apart (last).
+#[allow(clippy::type_complexity)]
+fn holes(windows: &mut [(u64, u64, Told, Told)], idle: u64) -> (HashMap<(Told, Told), (u64, u64)>, (u64, u64)) {
+    windows.sort_unstable_by_key(|w| (w.0, w.1));
+    let mut by: HashMap<(Told, Told), (u64, u64)> = HashMap::new();
+    let mut stood = (0, 0);
+    let mut last: Option<(u64, Told)> = None;
+    for &(start, end, first, then) in windows.iter() {
+        if let Some((until, what)) = last
+            && start > until
+        {
+            let hole = start - until;
+            let e = if hole >= idle { &mut stood } else { by.entry((what, first)).or_default() };
+            *e = (e.0 + 1, e.1 + hole);
+        }
+        if last.is_none_or(|(until, _)| end > until) {
+            last = Some((end, then));
+        }
+    }
+    (by, stood)
 }
 
 /// The parts of a prelude (`HostList::prelude`) timed in segment mode, and
 /// (last) the compare of copies in the card's memory after a submission's
-/// lists (2026-12-15: ~10 ms a frame in 24 lists in a timing run).
-pub(crate) const PRELUDE_PARTS: [&str; 6] = [
+/// lists (2026-12-15: ~10 ms a frame in 24 lists in a timing run); then the
+/// list ahead of a submission that brings those copies up to date, in its two
+/// parts (in no window until 2026-12-21).
+pub(crate) const PRELUDE_PARTS: [&str; 8] = [
     "preludes, whole",
     "preludes, into the copy states",
     "preludes, copies between depth textures and their colour twins",
     "preludes, uploads of title-written textures",
     "preludes, transitions to the states the list starts with",
     "the compare of copies in the card's memory after the lists, its passes",
+    "what the CPU changed sent up to copies in the card's memory ahead of a submission",
+    "the pieces of those copies hashed again",
 ];
 
 /// Segment mode: a stamp in a prelude ahead of a part of it; its pair, for
@@ -479,6 +523,7 @@ fn read_segments(ring: &Ring, sums: &mut SegSums, now: u64) {
             at.write_volatile(0);
             at.add(1).write_volatile(0);
         }
+        sums.windows.push((start, end, Told::Ours(part), Told::Ours(part)));
         let p = &mut sums.prelude_parts[part];
         *p = (p.0 + 1, p.1 + end.saturating_sub(start), p.2 + u64::from(items));
     }
@@ -506,6 +551,8 @@ fn read_segments(ring: &Ring, sums: &mut SegSums, now: u64) {
             at.add(1).write_volatile(0);
         }
         let took = end.saturating_sub(start);
+        let told = if prologue { Told::Start } else { Told::Gap };
+        sums.windows.push((start, end, told, told));
         if prologue {
             sums.prologues += 1;
             sums.prologue_ticks += took;
@@ -555,6 +602,9 @@ fn read_segments(ring: &Ring, sums: &mut SegSums, now: u64) {
             at.add(1).write_volatile(0);
         }
         let took = end.saturating_sub(start);
+        if let (Some(first), Some(last)) = (p.work.first(), p.work.last()) {
+            sums.windows.push((start, end, Told::Work(first.0), Told::Work(last.0)));
+        }
         sums.segments += 1;
         let n = p.work.len().max(1) as f64;
         let mut content: Vec<usize> = p.work.iter().map(|&(pso, _)| pso).collect();
@@ -707,7 +757,7 @@ pub(crate) fn note_groups(pso: usize, groups: u64) {
     }
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     let e = sums.get_or_insert_with(Default::default).groups.entry(pso).or_default();
-    *e = (e.0 + 1, e.1 + groups);
+    *e = (e.0 + 1, e.1 + groups, e.2.max(groups));
 }
 
 /// Reads the pairs of frames that have run.
@@ -775,7 +825,7 @@ pub(crate) fn line(frames: f64) {
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
     for (pso, (kind, n, t)) in top.into_iter().take(40) {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
-        let groups = sums.groups.get(&pso).map_or(String::new(), |&(d, g)| format!(", {:.0} groups a dispatch", g as f64 / d.max(1) as f64));
+        let groups = sums.groups.get(&pso).map_or(String::new(), |&(d, g, _)| format!(", {:.0} groups a dispatch", g as f64 / d.max(1) as f64));
         tracing::info!(
             "the card's time per frame by its own stamps, by pipeline: {:.2} ms in {:.1} ({}{groups}) {name}",
             ms(t),
@@ -796,6 +846,12 @@ fn segment_line(ring: &Ring, frames: f64) {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|s| s.names.clone())
+        .unwrap_or_default();
+    let groups = SUMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .map(|s| std::mem::take(&mut s.groups))
         .unwrap_or_default();
     let mut guard = SEGS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(sums) = guard.as_mut() else {
@@ -845,6 +901,30 @@ fn segment_line(ring: &Ring, frames: f64) {
             );
         }
     }
+    {
+        let mut windows = std::mem::take(&mut sums.windows);
+        // (The card stands 1.5 ms or more only for want of a submission.)
+        let (by, stood) = holes(&mut windows, (ring.ticks_per_ms * 1.5) as u64);
+        let told = |t: Told| match t {
+            Told::Work(pso) => names.get(&pso).map_or("?", String::as_str).to_owned(),
+            Told::Gap => "a gap inside a list".to_owned(),
+            Told::Start => "a list's start".to_owned(),
+            Told::Ours(part) => PRELUDE_PARTS[part].to_owned(),
+        };
+        let (n, ticks) = by.values().fold((0, 0), |a, e| (a.0 + e.0, a.1 + e.1));
+        let mut by: Vec<_> = by.into_iter().collect();
+        by.sort_unstable_by_key(|e| std::cmp::Reverse(e.1.1));
+        let text: Vec<String> =
+            by.iter().take(24).map(|((a, b), (n, t))| format!("{:.2} ms in {:.1}: {} to {}", ms(*t as f64), *n as f64 / frames, told(*a), told(*b))).collect();
+        tracing::info!(
+            "the card's time per frame in no window, between one's end and the next one's start: {:.1} holes, {:.1} ms (of 1.5 ms or more, the card without work: {:.1}, {:.1} ms); by what ends and begins there: {}",
+            n as f64 / frames,
+            ms(ticks as f64),
+            stood.0 as f64 / frames,
+            ms(stood.1 as f64),
+            text.join("; ")
+        );
+    }
     let mut states: Vec<((u32, u32), u64)> = sums.prelude_states.drain().collect();
     states.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
     if !states.is_empty() {
@@ -875,9 +955,12 @@ fn segment_line(ring: &Ring, frames: f64) {
     sums.compute_prologue_ticks = 0;
     let mut top: Vec<(usize, (Kind, f64, u64))> = sums.by_pipeline.drain().collect();
     top.sort_unstable_by(|a, b| b.1.1.total_cmp(&a.1.1));
-    for (pso, (kind, share, n)) in top.into_iter().take(30) {
+    for (pso, (kind, share, n)) in top.into_iter().take(160) {
+        let asked = groups.get(&pso).map_or(String::new(), |&(d, g, most)| {
+            format!(", {:.0} groups a dispatch, at most {most}", g as f64 / d.max(1) as f64)
+        });
         tracing::info!(
-            "the card's time per frame by segments, by pipeline: {:.2} ms (its share) in {:.1} ({}) {}",
+            "the card's time per frame by segments, by pipeline: {:.2} ms (its share) in {:.1} ({}{asked}) {}",
             ms(share),
             n as f64 / frames,
             kind.name(),
@@ -886,7 +969,7 @@ fn segment_line(ring: &Ring, frames: f64) {
     }
     let mut contents: Vec<(Vec<usize>, (u64, u64, u64))> = sums.by_content.drain().collect();
     contents.sort_unstable_by_key(|(_, (_, t, _))| std::cmp::Reverse(*t));
-    for (content, (n, t, work)) in contents.into_iter().take(20) {
+    for (content, (n, t, work)) in contents.into_iter().take(120) {
         let what: Vec<String> = content.iter().map(name).collect();
         tracing::info!(
             "the card's time per frame by segments, by content: {:.2} ms in {:.1} segments of {:.1} works: {}",
@@ -898,4 +981,26 @@ fn segment_line(ring: &Ring, frames: f64) {
     }
     sums.segments = 0;
     sums.lost = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_holes_are_the_time_in_no_window() {
+        let w = |a, b, t| (a, b, t, t);
+        let mut windows = vec![
+            w(100, 110, Told::Gap),
+            w(0, 50, Told::Work(7)),
+            // Inside another: no hole at its end.
+            w(10, 20, Told::Ours(5)),
+            w(60, 100, Told::Start),
+            w(1110, 1120, Told::Work(7)),
+        ];
+        let (by, stood) = holes(&mut windows, 500);
+        assert_eq!(by.len(), 1);
+        assert_eq!(by[&(Told::Work(7), Told::Start)], (1, 10));
+        assert_eq!(stood, (1, 1000));
+    }
 }

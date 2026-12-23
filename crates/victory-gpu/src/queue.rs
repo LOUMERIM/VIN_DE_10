@@ -861,6 +861,8 @@ impl Written {
         // Into the graphics heap fed on the card (`crate::heapfeed`): it goes
         // up there too (after larp's `crate::queue`).
         crate::heapfeed::layer_wrote(at as usize, bytes);
+        #[cfg(windows)]
+        crate::host::early::landed(at as usize, bytes);
     }
 }
 
@@ -1084,6 +1086,24 @@ fn frame_ends() {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
             crate::cores::settle();
+        }
+    }
+    if let Some(on) = crate::ab::pick("VICTORY_HELPERS_ABOVE") {
+        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+            crate::cores::settle_helpers();
+        }
+    }
+    if let Some(on) = crate::ab::pick("VICTORY_LANE_PRIORITY_AB") {
+        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+            crate::cores::settle_helpers();
+        }
+    }
+    if let Some(on) = crate::ab::pick("VICTORY_RECORDERS_PRIORITY") {
+        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+            crate::cores::settle_recorders();
         }
     }
     if let Some(on) = crate::ab::pick("VICTORY_CACHE_CORES") {

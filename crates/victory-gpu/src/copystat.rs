@@ -187,7 +187,29 @@ pub(crate) fn mode() -> u8 {
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
 type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
-static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
+/// In parts, a thread always in the same: with one for all, who had it lost
+/// its core now and then, and the submitting thread's work stood for it (once
+/// 11 ms of a frame, timeline tl17-k).
+static RANGES: [Mutex<Option<Ranges>>; 32] = [const { Mutex::new(None) }; 32];
+
+/// This thread's part of 32.
+fn part() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local!(static PART: usize = NEXT.fetch_add(1, Relaxed) % 32);
+    PART.with(|p| *p)
+}
+
+/// [`RANGES`], all parts together, taken.
+fn take_ranges() -> Ranges {
+    let mut all = Ranges::new();
+    for part in &RANGES {
+        for (key, r) in part.lock().unwrap_or_else(|e| e.into_inner()).take().into_iter().flatten() {
+            let e = all.entry(key).or_insert((0, 0, 0, r.3));
+            *e = (e.0 + r.0, e.1 + r.1, e.2 + r.2, r.3);
+        }
+    }
+    all
+}
 
 /// Per range copied whole because its memory is not watched (start,
 /// length): copies and microseconds.
@@ -345,7 +367,7 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
-    let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = RANGES[part()].lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
         .entry((src, len))
@@ -944,10 +966,6 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
-    tracing::info!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
-        crate::resource::placed_filler_twins()
-    );
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.
@@ -956,8 +974,9 @@ fn log_memory() {
     let views = crate::descriptor::views_kept();
     let own: Vec<u64> = (0..8).map(owned).collect();
     tracing::info!(
-        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
+        "memory, what holds it: {} host lists alive ({} allocators shared, VICTORY_SHARED_ALLOCATORS); their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
         alive[0],
+        crate::host::allocs::ALIVE.load(Relaxed),
         alive[1],
         mb(alive[2]),
         alive[3],
@@ -1132,7 +1151,8 @@ struct Submitter {
 /// By thread: the submitting threads, and list-call time (nanoseconds,
 /// calls) of every recording thread.
 static SUBMITTERS: Mutex<Vec<(u32, Submitter)>> = Mutex::new(Vec::new());
-static RECORDERS: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+/// (In parts, as [`RANGES`].)
+static RECORDERS: [Mutex<Vec<(u32, u64, u64)>>; 32] = [const { Mutex::new(Vec::new()) }; 32];
 
 thread_local! {
     /// This thread's last submission: when it returned ([`now_us`]) and the
@@ -1209,7 +1229,7 @@ pub(crate) fn recorded(started: std::time::Instant) {
     }
     UNSENT.with(|u| u.set((0, 0)));
     let id = thread_id();
-    let mut all = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = RECORDERS[part()].lock().unwrap_or_else(|e| e.into_inner());
     match all.iter_mut().find(|r| r.0 == id) {
         Some(r) => (r.1, r.2) = (r.1 + unsent, r.2 + calls),
         None => all.push((id, unsent, calls)),
@@ -1583,7 +1603,8 @@ pub(crate) fn log(frames: f64) {
             per(s.lock),
         );
     }
-    let mut recorders = std::mem::take(&mut *RECORDERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut recorders: Vec<_> =
+        RECORDERS.iter().flat_map(|r| std::mem::take(&mut *r.lock().unwrap_or_else(|e| e.into_inner()))).collect();
     recorders.sort_by_key(|r| std::cmp::Reverse(r.1));
     let busiest: Vec<String> = recorders
         .iter()
@@ -1594,8 +1615,7 @@ pub(crate) fn log(frames: f64) {
     log_memory();
     #[cfg(feature = "diagnostics")]
     crate::watch::alone_line(frames);
-    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
+    let mut ranges: Vec<_> = take_ranges().into_iter().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     // The kind of memory of each range, asked once per address: a question
     // walks the page tables to the end of the pages alike, up to 10 ms in

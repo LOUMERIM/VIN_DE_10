@@ -64,6 +64,24 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
+/// Follows the key on a thread of its own, from the first call on. (Asked
+/// for by the submitting thread at every present, the key's state stood for
+/// as long as the system's windows did: 183 of the 523 samples of that
+/// thread, run prof62-k, with Windows' compositor stopping 0.6 s at a time.)
+fn follow_key() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-panel-key".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                if pressed() {
+                    shown().fetch_xor(true, Ordering::Relaxed);
+                }
+            }
+        });
+    });
+}
+
 /// F3 was pressed since the last call, with one of our windows in front.
 fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
@@ -754,11 +772,9 @@ impl Panel {
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
-    /// this call. (Not shown it asks for the key's state and no more.)
+    /// this call. (Not shown it does no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
-        }
+        follow_key();
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
             return;

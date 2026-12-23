@@ -64,6 +64,10 @@ impl Slot {
     }
 }
 
+/// A slot that the thread that sends (`super::sender`) fills in, for the
+/// submission's plan, which it comes back with.
+pub(super) type Later = std::sync::Arc<Mutex<Option<Slot>>>;
+
 struct Queue {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,

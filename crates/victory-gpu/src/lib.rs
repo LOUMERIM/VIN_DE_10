@@ -107,6 +107,12 @@ mod tdr;
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
+mod ahead;
+#[cfg(feature = "diagnostics")]
+pub use ahead::trail::{image_at as trail_image_at, tell as tell_trail};
+#[cfg(windows)]
+pub mod quiet;
+#[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;

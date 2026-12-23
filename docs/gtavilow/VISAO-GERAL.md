@@ -1,4 +1,33 @@
-# Visão geral do desempenho (20/12/2026, noite)
+# Visão geral do desempenho (22/12/2026, noite)
+
+## O que mudou em 21 e 22/12: de ~14,2 para ~20 fps parado
+
+Números do perfil low na cela, parado. `ms` é o ganho por quadro, medido ligando e desligando dentro da mesma rodada.
+
+| O que | Ganho |
+|---|---|
+| O título é avisado um quadro antes de que a placa terminou, e grava o próximo enquanto ela desenha (`VICTORY_TELL_AHEAD`) | 58–59 ms por quadro contra 65–68; até um quadro a mais entre o controle e a tela |
+| Uploads, present e listas em threads próprias | −4,7, −3,2 e −1,8 a −2,9 ms |
+| O que cada desenho lê só é visto de novo quando uma textura mudou; tabelas copiadas de uma vez | −2,9 e −1,5 ms |
+| Duas ondas de 32 do console numa de 64 da placa (sombras das lâmpadas e outros) | −2,4 ms |
+| Uma preparação para todas as filas; só o que um passo escreveu é atualizado de novo | −2,4 e −2,3 ms |
+| Exe com LTO e instruções AVX2 | de ~18 para 19,2 fps, entre rodadas |
+| A fatia de cada programa de mesh do tamanho dele (D-082) | −1,3 ms (±0,5) |
+| As ajudantes da thread de envio com a prioridade dela (D-083) | −0,8 ms (±0,2) |
+| Só as texturas escritas conferidas de novo; as cópias percorridas uma vez (D-083) | −1,1 e −0,4 ms (±0,3) |
+| Alocadores de comando divididos (D-081) | nenhum fps parado; o fim da queda por memória ao andar |
+| O passe que sombreia o que os raios acertam fica de fora (sem os raios, nada é acertado) | ~1 ms, não separado do ruído |
+
+- **Duas quedas com causa e conserto.** A do aviso adiantado: o que a placa escrevia tarde entrava por cima de memória que o título
+  já tinha reaproveitado (D-077). E uma no driver da AMD: um registro de sampler num heap de views (D-080), defeito antigo.
+- **E uma terceira, só ao andar:** a memória do PC que a placa pode usar (7,46 GB) acabava. Cada alocador de comando ocupava 1 MB
+  dela; agora 16 listas dividem um (D-081).
+- **Estabilidade:** 40 min com movimento desde o 5º minuto, sem queda, com o `play.ps1` como sai (`mov67-k`): 19,7 fps parado
+  (20,4 pela média por segundo), 18–19 andando, ~1 min a 2–13 fps na troca de região, 15–16 depois dela. E 40 min parado com o
+  estresse que provocava a primeira queda (`slow60-u1`, com o exe do meio-dia).
+- **Para 30 fps** a placa tem de fazer ~30 % menos: ela trabalha ~47 ms por quadro e fica só ~3 ms parada.
+- **Onde podem estar:** as comparações das cópias numa fila de compute nossa (~1,5–2 ms, complexo). O passe
+  `34fb51b8` (3 ms) parece limitado pela memória da placa: ~9 ns por pixel, com ~50 leituras e escritas em cada um.
 
 ## Diagnóstico geral, segunda rodada (20/12, tarde): mais 10 coisas difíceis de achar
 
@@ -57,7 +86,9 @@ a placa). O item 8 da primeira lista (`VICTORY_MESH_FLIP`) ficou inconclusivo e 
   1. as sombras das lâmpadas com 1 onda por SIMD (item 7 da primeira lista), no tradutor de shaders;
   2. a placa parada atrás da thread de envio depois de cada leitura de memória do jogo (item 5);
   3. a sua escolha que falta: o item 8 (mais orçamento de placa para texturas, imagem).
-- **A escala 0,4 entrou no perfil low** (D-071, sua escolha, para não mexer mais) e saiu o release v0.2.0 do VIN_DE_10.
+- **A escala 0,4 entrou no perfil low** (D-071, sua escolha, para não mexer mais).
+- **Release v0.2.0 publicado:** https://github.com/LOUMERIM/VIN_DE_10/releases/tag/v0.2.0, com o zip anexado (5,8 MB) e o
+  código de 15 a 20/12 no `main` do VIN_DE_10 (`690f7ec`). O exe do zip, rodado da pasta extraída, deu **14,20 fps**.
 - Commits locais `cf711473c` e `c442f40c4`, não enviados ao vilowka, porque nada deles mudou o fps.
 
 ## O que mudou em 20/12, à tarde: a fila de texturas, e a placa é o muro

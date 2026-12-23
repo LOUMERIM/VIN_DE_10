@@ -1254,6 +1254,11 @@ impl Staging {
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
+    /// The title memory a refresh reads.
+    pub(crate) fn span(&self) -> (usize, usize) {
+        (self.memory as usize, self.memory as usize + self.read)
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {

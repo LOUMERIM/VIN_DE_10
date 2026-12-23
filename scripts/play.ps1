@@ -6,7 +6,7 @@
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
 # -Build        target\diag (the default, the build all measurements are of) or target\release
-#               Light DRED is requested by default for diag and requires --features diagnostics.
+#               Light DRED is requested by default for diag (not with -Profile low) and requires --features diagnostics.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # GTAVILOW (docs/gtavilow/PHASES.md):
 # -Profile      low  (target\diag\victory.exe doctor says which fits): Series S, -LowMemory, the
@@ -63,7 +63,9 @@ $settings = @{
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
 }
-if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
+# (Not in the low profile since 2026-12-22, D-074: it notes every command of every list and took about 1 fps.
+# After a device loss: -More @{VICTORY_D3D12_DRED='light'}.)
+if ($Build -eq 'diag' -and $Profile -ne 'low') { $settings.VICTORY_D3D12_DRED = 'light' }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
 } else {
@@ -102,7 +104,10 @@ if ($Profile -eq 'low') {
     # budget (half the RAM, 7.46 GB) ran out (0x8007000E, run of 2026-11-28 12:29) while 2.8 GB of
     # the card were free. Windows go there while the card is under 80% of its budget; the rest stay
     # in shared memory as before. (VICTORY_WINDOW_PLAIN above only counts for windows on the card.)
-    $settings.VICTORY_CARD_WINDOWS_MB = '3584'
+    # At most 896 MB of them (D-073, 2026-12-22; 3584 before): how many went there changed from run to run, and with
+    # 1.9 GB the card ended over its 7.37 GB budget and the same build gave 9-15 fps instead of 17 (1280 left it at the
+    # edge once the textures came in all their levels: 7.35 GB and ~10 fps, ab-front-k; 896: 6.5 GB and 18, ab-fs-k).
+    $settings.VICTORY_CARD_WINDOWS_MB = '896'
     $settings.VICTORY_WINDOW_IN_TITLE = '1'
     # Every title buffer's copy on the card (not only those of 16 MiB or more, the default under 12 GB):
     # shaders read them from the card's memory and the card, not the CPU, looks for what they wrote.
@@ -174,7 +179,9 @@ if ($Profile -eq 'low') {
     # made from 1 MiB (8 before): made anew each time, 77 MB a frame of new pages took the submitting
     # thread ~20 ms a frame; with 64 MB spare it takes 2.5 ms, 9.99 -> 11.29 fps at the best cut
     # (late-cut-k, spare64-cut-k), the shared memory the same. -More @{VICTORY_SEND_SPARE_MB='0'}: none.
-    $settings.VICTORY_SEND_SPARE_MB = '64'
+    # 192 since 2026-12-22: at 17 fps the sends in the air pass 64 MB, and ~2 buffers a frame (17 MB) were made anew: -0.7 to
+    # -1.0 ms a frame, measured inside one run (ab-fs-k); the shared memory stays at ~5.2 of 7.46 GB.
+    $settings.VICTORY_SEND_SPARE_MB = '192'
     # A full-screen pass (three vertices, one instance) whose pixel shader hangs the RX 580 a minute or two
     # after it first draws, device hung (887A0006) with no page fault, in every run that reached it on
     # 2026-11-28; with it skipped, or with a stub pixel shader in its place, runs went 9 minutes on. It reads
@@ -226,6 +233,9 @@ if ($Profile -eq 'low') {
         'ffdb43445541c981'
     )
     $settings.VICTORY_SKIP_PIPELINES = ($skipFog + $skipProbeRays) -join ','
+    # The shading of what rays hit, 140 dispatches a frame in the cell: without -RayTracing no structure is built, so none hits
+    # anything (D-079). Pictures with and without it, 10 s each in turns, are the same. -More @{VICTORY_SKIP_NAMED=''}: drawn.
+    if (-not $RayTracing) { $settings.VICTORY_SKIP_NAMED = 'CS_RaytracingResolve_' }
     # With the title's passes lighter the card waits for our submitting thread (~12 ms a frame, 2026-12-16), and
     # 6-8 ms of that thread went waiting for the heaps' records. VICTORY_PORT_JOURNAL (renderer port #7, off by
     # default) asks for the heaps' round at the title's submit, so it runs while the submission waits in line, and
@@ -269,6 +279,60 @@ if ($Profile -eq 'low') {
     # refreshes 14.8-16.4 ms against 18.4-20.4; fps the same with the card 87-90 % busy, 12.47 against 12.41 by day).
     # -More @{VICTORY_PORT_GUARD=''}: one lock taken whole, as before.
     $settings.VICTORY_PORT_GUARD = '1'
+    # The night of 2026-12-22 (D-072 to D-074), each measured inside one run, on against off (docs/gtavilow/MEASUREMENTS.md).
+    # The title is told a frame early that the card is done, so it records its next frame while the card draws: 58-59 ms a
+    # frame against 65-68, up to a frame more between the pad and the screen. While the card's bytes of a frame told early
+    # have not landed, what the title wrote since then stays (ahead/newer.rs). -More @{VICTORY_TELL_AHEAD=''}: told when done.
+    $settings.VICTORY_QUIET_WAIT = '1'
+    $settings.VICTORY_TELL_FIRST = '1'
+    $settings.VICTORY_TELL_AHEAD = '1'
+    # Compute programs of the title's 32-lane waves run two waves in one of the card's 64 lanes where the translator can
+    # (lamp shadows and others; the idea and part of the code from avatarmanz PR 363): -2.4 ms a frame.
+    $settings.VICTORY_WAVE_PAIRS = '1'
+    # The lists go to the card from a thread of their own, the present and the uploads too: -1.8 to -2.9, -3.2, -4.7 ms.
+    $settings.VICTORY_SEND_ASIDE = '1'
+    $settings.VICTORY_PRESENT_ASIDE = '1'
+    $settings.VICTORY_UP_QUEUE = '1'
+    # Constants read in the card's copies; barriers joined; stores and copies beside the guards: -1.0, -0.2, -1.6, -0.5 ms.
+    $settings.VICTORY_PORT_CBV = '1'
+    $settings.VICTORY_PORT_CBV_COPIES = '1'
+    $settings.VICTORY_JOIN_BARRIERS = '1'
+    $settings.VICTORY_STORE_BESIDE = '1'
+    $settings.VICTORY_COPY_BESIDE = '1'
+    # A table's descriptors copied in one call; what draws read looked at again only when a texture changed: -1.5, -2.9 ms.
+    $settings.VICTORY_TABLE_BATCH = '1'
+    $settings.VICTORY_READY_KEYS = '1'
+    # Part of the same set in the 12-minute runs without a crash (tl26-k, w1280-k), not measured each alone.
+    $settings.VICTORY_LIST_PLAN = '1'
+    $settings.VICTORY_JOIN_REFRESH = '1'
+    $settings.VICTORY_TABLE_QUICK = '1'
+    $settings.VICTORY_LISTS_ASIDE = '1'
+    # 16 host lists record into one allocator, one after another (D-081): each allocator takes 1 MB of the PC's memory
+    # shared with the card whatever is in it, and the world keeps ~1,500 lists alive. That memory 5,982 -> 4,671 MB, and
+    # no crash for want of it once the camera moves (mov58-k died of it at 500 s). The fps standing still is the same.
+    # -More @{VICTORY_SHARED_ALLOCATORS=''}: one each, as before.
+    $settings.VICTORY_SHARED_ALLOCATORS = '16'
+    # Each held mesh call gets a slice of output of the size its program needs (D-082), instead of 32 MB for every call of
+    # a run with one large program in it, six a run: 274 -> 184 runs a frame, -1.3 ms, more the longer the game runs.
+    $settings.VICTORY_MESH_OWN_SLICES = '1'
+    # The threads the submitting one shares its work with run above the normal priority, as it does (D-083): with every
+    # processor thread taken they stood milliseconds before they began. Refreshes 14-15 -> 9-10 ms a frame, -0.8 ms.
+    $settings.VICTORY_HELPERS_ABOVE = '1'
+    # The submitting thread goes once, not three times, through the copies of a submission's lists, and a title copy has only
+    # the textures it wrote into looked at again, not all of them (D-083): -0.4 (+-0.3) and -1.1 ms (+-0.3).
+    $settings.VICTORY_PLAN_UNION = '1'
+    $settings.VICTORY_TEXTURES_KEPT = '1'
+    # One preparation takes parts of all the title's queues together, and behind a step only what it wrote is brought up to
+    # date again (D-076): -2.4 and -2.3 ms a frame. The three after them: -0.6, -0.7 and -0.3, about what can be measured.
+    $settings.VICTORY_JOIN_QUEUES = '1'
+    $settings.VICTORY_FRONT_ALL = '1'
+    $settings.VICTORY_WRITTEN_ONLY = '1'
+    $settings.VICTORY_UNDER_ASIDE = '1'
+    $settings.VICTORY_LATE_WAIT_LISTS = '512'
+    $settings.VICTORY_SWEEP_EVERY = '6000'
+    # Told early, the title gives back or takes anew memory the card has not written yet: the card's bytes stay out of what
+    # it wrote since, though it be as it was before. Without it the title now and then ended in its own page allocator (D-077).
+    $settings.VICTORY_LATE_KEEP = '1'
     # (On by default in every profile since 2026-11-29, ported from foxhound: VICTORY_PRELUDE_POOL, host
     # lists give their prelude back at reset; VICTORY_ROOM_REAL, no new textures with the card's memory
     # within 256 MB of its budget. -More @{VICTORY_PRELUDE_POOL='0'} or @{VICTORY_ROOM_REAL='0'}: as before.)

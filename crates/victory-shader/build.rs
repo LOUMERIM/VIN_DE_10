@@ -14,7 +14,10 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
+        } else if p.extension().is_some_and(|x| x == "rs")
+            // (A file of tests translates nothing.)
+            && !p.file_name().is_some_and(|n| n.to_string_lossy().ends_with("_tests.rs"))
+        {
             out.push(p);
         }
     }

@@ -281,3 +281,30 @@ fn the_buffer_fits_its_regions() {
         assert_eq!(r.index_bytes, i);
     }
 }
+
+/// A program whose groups did not fit gets the slice they were told to need,
+/// 32 MiB at most, and the others keep the least one.
+#[test]
+fn a_program_gets_a_slice_of_its_own_size() {
+    const LEAST: u64 = 4 << 20;
+    // (Numbers no pipeline has.)
+    let (small, large) = (0x11_usize, 0x13_usize);
+    let any = |_: u64| true;
+    assert_eq!(slice_for(small, LEAST, any), Some(LEAST));
+    let told = tag_of(large, LEAST, LEAST);
+    assert!(told >= 2 && told >> TAG_BITS == 0, "never doubled yet");
+    // The pass adds the doublings it wanted to the ones the call had.
+    too_big(told + (1 << TAG_BITS));
+    assert_eq!(slice_for(large, LEAST, any), Some(LEAST * 2));
+    assert_eq!(slice_for(small, LEAST, any), Some(LEAST));
+    let told = tag_of(large, LEAST * 2, LEAST);
+    assert_eq!(told >> TAG_BITS, 1);
+    too_big(told + (7 << TAG_BITS));
+    assert_eq!(slice_for(large, LEAST, any), Some(32 << 20), "no more than the largest");
+    // A smaller need told later (of an older run) takes nothing back.
+    too_big(told);
+    assert_eq!(slice_for(large, LEAST, any), Some(32 << 20));
+    // A direct call's groups are known: the least slice that holds them.
+    assert_eq!(slice_for(small, LEAST, |s| s >= LEAST * 3), Some(LEAST * 4));
+    assert_eq!(slice_for(small, LEAST, |s| s > 32 << 20), None);
+}

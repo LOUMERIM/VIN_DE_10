@@ -293,6 +293,8 @@ fn half_shift(width: u32) -> u32 {
 struct Pad {
     /// The console group's size.
     threads: [u32; 3],
+    /// Two console waves share a host wave ([`Lower::split_prologue`]) instead of taking one each.
+    split: bool,
 }
 
 /// The host group for a console wave32 group of `count` threads on a host of 64-lane waves alone
@@ -369,6 +371,9 @@ struct Lower<'a> {
     /// Two console groups per host group: the console group's size
     /// ([`super::shader::Pairs`]).
     doubled: Option<[u32; 3]>,
+    /// With `doubled`: the dwords of shared memory each console group has; the upper half's group
+    /// takes the second run of them.
+    doubled_lds: u32,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh as vertex shader: the group of the vertex being shaded
@@ -1694,34 +1699,7 @@ fn wave_wide() -> bool {
 }
 
 #[cfg(test)]
-mod declared_wave_tests {
-    use super::{declared_wave, padded_threads};
-
-    /// Groups of several whole console waves, up to the host's 1,024
-    /// threads, are padded; one wave, part of one, or more are not.
-    #[test]
-    fn padded_groups_are_whole_console_waves_past_one() {
-        assert_eq!(padded_threads(64), Some(128), "two console waves, two host waves");
-        assert_eq!(padded_threads(256), Some(512));
-        assert_eq!(padded_threads(512), Some(1024), "the host's most");
-        assert_eq!(padded_threads(544), None, "past 1,024 host threads");
-        assert_eq!(padded_threads(32), None, "one wave: declared_wave");
-        assert_eq!(padded_threads(48), None, "a console wave not whole");
-        assert_eq!(padded_threads(8), None);
-    }
-
-    /// Only a wave32 group that is one whole wave, on a host of wider waves
-    /// alone, declares the host's width; nothing changes elsewhere.
-    #[test]
-    fn a_whole_wave_group_takes_the_hosts_narrowest_wave() {
-        assert_eq!(declared_wave(32, true, 64), 64, "RX 580: a group of 32 threads");
-        assert_eq!(declared_wave(32, false, 64), 32, "more or fewer threads than a console wave");
-        assert_eq!(declared_wave(32, true, 32), 32, "RDNA and NVIDIA run waves of 32");
-        assert_eq!(declared_wave(32, true, 0), 32, "host not known");
-        assert_eq!(declared_wave(64, true, 64), 64);
-        assert_eq!(declared_wave(64, false, 32), 64, "the host of 32 has its own forms");
-    }
-}
+mod declared_wave_tests;
 
 thread_local! {
     /// See [`take_needs`].
@@ -1809,10 +1787,15 @@ pub fn host_settings() -> [u32; 6] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        // (bit 1: paired groups, `wave_pairs`)
-        u32::from(no_barycentrics()) | u32::from(wave_pairs()) << 1,
+        // (from bit 1: paired groups, `wave_pairs`, by the form of them: `PAIRS_FORM`)
+        u32::from(no_barycentrics()) | if wave_pairs() { PAIRS_FORM << 1 } else { 0 },
     ]
 }
+
+/// The form of the programs [`wave_pairs`] makes, in a cache's key ([`host_settings`]): the next
+/// number when what it makes changes (1: 2026-12-06, every heap view non-uniform; 2: 2026-12-21,
+/// groups of several waves too, uniform where it can be).
+const PAIRS_FORM: u32 = 2;
 
 /// Whether a console wave32 compute program of 32-thread groups runs two of
 /// its groups in each host group of 64 on a card of 64-lane waves alone
@@ -1825,13 +1808,26 @@ pub fn host_settings() -> [u32; 6] {
 /// (`VICTORY_AB` is not read here: [`super::translation_fingerprint`] takes
 /// the value of every switch the translator reads.)
 ///
+/// Groups of several console waves of 32 ([`Pad`]) run them two to a host wave
+/// with it too, instead of one each (2026-12-21).
+///
 /// On the RX 580 such a group fills one wave of 64 with half its lanes idle,
 /// where the console's wave of 32 is full: the heaviest compute passes of
 /// the world are of 32-thread groups (2026-12-06: 8x4 or 32x1, 2 to 17 ms
 /// each, compute ~80 % of the card's time).
 pub(super) fn wave_pairs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIRS.get() {
+        return on && !NO_PAIRS.get();
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_PAIRS").is_some_and(|v| v != "0")) && !NO_PAIRS.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`wave_pairs`], for its thread only.
+    pub(super) static TEST_PAIRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -2188,6 +2184,7 @@ impl<'a> Lower<'a> {
         let mut halves: Option<u32> = None;
         let mut pad: Option<Pad> = None;
         let mut doubled: Option<[u32; 3]> = None;
+        let mut doubled_lds = 0;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -2316,19 +2313,22 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            // Two console groups of 32 threads in one host group of 64 (`Pairs`): no LDS, no
-            // group barrier, not counted in threads (the structure builder's), one console wave.
+            // Two console groups of 32 threads in one host group of 64 (`Pairs`): not counted in
+            // threads (the structure builder's), one console wave. Each group has its own half of
+            // the shared memory, and a group barrier, whose lanes are all of one wave, only orders
+            // memory (`fence_only`).
             if wave == 32
                 && !x.native.wave64
                 && group == 32
-                && s.lds_dwords == 0
+                && s.lds_dwords <= 4096
                 && halves.is_none()
                 && host_min_wave() > 32
                 && host_max_wave() >= 64
                 && wave_pairs()
-                && !insts().any(|i| i.name() == "s_barrier")
                 && !counted_in_threads(x)
             {
+                doubled_lds = s.lds_dwords;
+                s.lds_dwords *= 2;
                 s.wave_size = Some(64);
                 s.threads = Some([64, 1, 1]);
                 doubled = Some(cs.threads);
@@ -2341,9 +2341,11 @@ impl<'a> Lower<'a> {
                             && host_max_wave() >= 64
                             && wave_wide() =>
                     {
+                        // (or two console waves in each host wave, each half answering its own)
+                        let split = wave_pairs();
                         s.wave_size = Some(64);
-                        s.threads = Some([host, 1, 1]);
-                        pad = Some(Pad { threads: cs.threads });
+                        s.threads = Some([if split { group } else { host }, 1, 1]);
+                        pad = Some(Pad { threads: cs.threads, split });
                     }
                     _ => s.wave_size = Some(declared_wave(wave, group == wave && wave_wide(), host_min_wave())),
                 }
@@ -2375,6 +2377,7 @@ impl<'a> Lower<'a> {
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
                 .filter(|&b| {
                     cut_short
+                        || doubled.is_some()
                         || all
                             .as_ref()
                             .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
@@ -2531,6 +2534,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             pad,
             doubled,
+            doubled_lds,
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -3123,10 +3127,8 @@ impl<'a> Lower<'a> {
         // the lanes that are here, when not all are
         let here = (!every).then(|| {
             self.s.flags |= flags::WAVE_OPS;
-            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
             let yes = self.s.m.bool(true);
-            let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
-            (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1))
+            self.s.ballot(c, yes)
         });
         // `v` of the first lane here of the `n` (a power of two) lanes from `base`: +0 of none
         let first_of = |l: &mut Self, v: V, base: V, n: u32| {
@@ -3176,8 +3178,10 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
-        if self.pad.is_some() {
-            self.pad_prologue();
+        match self.pad {
+            Some(p) if p.split => self.split_prologue(p.threads),
+            Some(_) => self.pad_prologue(),
+            None => {}
         }
         if let Some(console) = self.doubled {
             self.pairs_prologue(console);
@@ -4572,13 +4576,7 @@ impl<'a> Lower<'a> {
                 let bit = self.boolean(m, at);
                 self.balloting.remove(&lo);
                 let bit = self.launched(at, bit?, lo);
-                let i32t = self.s.t.i32;
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self
-                    .s
-                    .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
-                self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                let mut xy = self.s.ballot(at, bit);
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
@@ -5629,7 +5627,21 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(at, Term::CondBr(runs, body, out));
         self.s.m.terminate(out, Term::Ret);
         self.s.entry = body;
-        self.s.pairs = Some(super::shader::Pairs { half, tid, group_x, console, failed: false });
+        self.s.pairs = Some(super::shader::Pairs { half, tid, group_x: Some(group_x), console, failed: false });
+    }
+
+    /// [`Pad`] with `split`: the console's waves of 32 two to a host wave, lanes 0-31 and 32-63,
+    /// where one each left half the card's lanes idle (2026-12-21: the world's two longest passes,
+    /// its upscaler and the screen probes' resolve). From here on [`Shader::op`] answers what sees
+    /// the wave per half; group and thread ids are the group's own.
+    fn split_prologue(&mut self, console: [u32; 3]) {
+        let at = self.s.entry;
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
+        let tid = self.s.op_raw(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let k32 = self.s.m.i32(32);
+        let half = self.s.m.cmp(at, pred::IUGE, tid, k32);
+        self.s.pairs = Some(super::shader::Pairs { half, tid, group_x: None, console, failed: false });
     }
 
     /// [`Pad`]: the lanes past a console wave's 32 leave before the program (every host wave holds
@@ -5662,15 +5674,7 @@ impl<'a> Lower<'a> {
         if self.halves.is_some() {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
-            let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
-            return Val::I32(match c {
-                0 => self.s.m.bin(e, Bin::URem, f, xk),
-                1 => {
-                    let t = self.s.m.bin(e, Bin::UDiv, f, xk);
-                    self.s.m.bin(e, Bin::URem, t, yk)
-                }
-                _ => self.s.m.bin(e, Bin::UDiv, f, xy),
-            });
+            return Val::I32(self.thread_part(f, [x, y], c));
         }
         let flat = self.s.op(
             e,
@@ -5680,6 +5684,16 @@ impl<'a> Lower<'a> {
             96,
             &[],
         );
+        if self.pad.is_some_and(|p| p.split) {
+            // (the host's own wave and lane: the console's waves are its halves, in order)
+            let first = self.s.op_raw(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+            let mask = self.s.m.i32(!63);
+            let base = self.s.m.bin(e, Bin::And, first, mask);
+            let lane = self.s.pairs.expect("made with the split").tid;
+            let f = self.s.m.bin(e, Bin::Add, base, lane);
+            self.s.flags |= flags::WAVE_OPS;
+            return Val::I32(self.thread_part(f, [x, y], c));
+        }
         let first = self.s.op(
             e,
             "waveReadLaneFirst.i32",
@@ -5699,15 +5713,21 @@ impl<'a> Lower<'a> {
         let lane = self.lane_index();
         let f = self.s.m.bin(e, Bin::Add, base, lane);
         self.s.flags |= flags::WAVE_OPS;
+        Val::I32(self.thread_part(f, [x, y], c))
+    }
+
+    /// Component `c` of the thread id of the group's thread `f`, in a group `x` by `y` by any.
+    fn thread_part(&mut self, f: V, [x, y]: [u32; 2], c: u8) -> V {
+        let e = self.s.entry;
         let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
-        Val::I32(match c {
+        match c {
             0 => self.s.m.bin(e, Bin::URem, f, xk),
             1 => {
                 let t = self.s.m.bin(e, Bin::UDiv, f, xk);
                 self.s.m.bin(e, Bin::URem, t, yk)
             }
             _ => self.s.m.bin(e, Bin::UDiv, f, xy),
-        })
+        }
     }
 
     /// Mesh: the counts and the primitives no lane exports. The console's
@@ -6033,9 +6053,7 @@ impl<'a> Lower<'a> {
         let Some(g) = guard else {
             return (first, self.s.m.bool(true));
         };
-        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-        let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let (lo, hi) = self.s.ballot(c, g);
         let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
         // FirstbitLo (dx.op 32): the lowest set bit
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
@@ -6210,7 +6228,13 @@ impl<'a> Lower<'a> {
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
-            let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let mut index = l.s.m.bin(c, Bin::LShr, at, two);
+            if l.doubled.is_some() {
+                let (own, zero) = (l.s.m.i32(l.doubled_lds), l.s.m.i32(0));
+                let half = l.s.pairs.expect("made with the pairs").half;
+                let from = l.s.m.select(c, half, own, zero);
+                index = l.s.m.bin(c, Bin::Add, index, from);
+            }
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
@@ -9998,13 +10022,7 @@ impl<'a> Lower<'a> {
                     // Ballot the console EXEC guard as well as the host's active
                     // invocations. Never shuffle from an inactive host lane.
                     let enabled = guard.unwrap_or_else(|| self.s.m.bool(true));
-                    let i32t = self.s.t.i32;
-                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                    let mask = self.s.op(
-                        c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[enabled],
-                    );
-                    let lo = self.s.m.extract(c, mask, 0);
-                    let hi = self.s.m.extract(c, mask, 1);
+                    let (lo, hi) = self.s.ballot(c, enabled);
                     let lower = self.s.m.cmp(c, pred::IULT, src, k32);
                     let word = self.s.m.select(c, lower, lo, hi);
                     let bit = self.s.m.bin(c, Bin::And, src, k31);

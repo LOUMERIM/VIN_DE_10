@@ -569,22 +569,26 @@ impl Notes {
 /// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
 /// which the card wrote, go into title memory from `title` on and into
 /// `held` ([`crate::safecopy::merge`] says how, and what `take` is). The
-/// piece lies in one 64 KiB block of title memory. Returns the bytes put.
+/// piece lies in one 64 KiB block of title memory. `theirs`: what is not in
+/// `parts` because the title wrote it since the card's work was submitted.
+/// Returns the bytes put.
 ///
 /// # Safety
 /// `now` and `held` are ours from 0 to the last part's end, and nothing but
 /// the card writes `now` there, nothing but this call `held`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn piece(
     title: usize,
     now: *const u8,
     held: *mut u8,
     parts: &[(usize, usize)],
+    theirs: &[(usize, usize)],
     take: bool,
     notes: &mut Notes,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_at(title, now, held, parts, theirs, take, notes, beside_on(), copy) }
 }
 
 /// [`piece`], and whether a view of ours is looked for.
@@ -597,6 +601,7 @@ unsafe fn piece_at(
     now: *const u8,
     held: *mut u8,
     parts: &[(usize, usize)],
+    theirs: &[(usize, usize)],
     take: bool,
     notes: &mut Notes,
     beside: bool,
@@ -611,6 +616,29 @@ unsafe fn piece_at(
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let by_block = crate::ahead::newer::by_block();
+    let heap = |whose: usize| {
+        let mut word = [0u8; 8];
+        crate::inplace::beside_page(title / BLOCK * BLOCK).is_some()
+            // SAFETY: an array of ours; what cannot be read is said so.
+            && unsafe { crate::safecopy::copy(word.as_mut_ptr(), whose as *const u8, word.len()) }
+    };
+    let about = || {
+        // SAFETY: the caller's copy, or none.
+        let copy = unsafe { copy.as_ref() }.map_or(String::new(), crate::shadow::Shadow::told_short);
+        format!("{copy}; landed {}, late {}", crate::host::landed(), crate::ahead::newer::late())
+    };
+    // SAFETY: the caller's.
+    if by_block && unsafe { crate::ahead::newer::a_note_stays(title, now, held, parts, heap, about) } {
+        // The card has the title's bytes again, or its shaders would read
+        // there what is not put here.
+        // SAFETY: the caller's copy, or none.
+        if let Some(copy) = unsafe { copy.as_ref() } {
+            let from = title - copy.span().0 as usize;
+            copy.resend(from, from + end);
+        }
+        return 0;
+    }
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
@@ -638,6 +666,13 @@ unsafe fn piece_at(
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
+    let late = crate::ahead::newer::late();
+    if late && by_block && !theirs.is_empty() {
+        // SAFETY: the caller's; `into` as below.
+        unsafe { crate::ahead::newer::keep_between(title, into as *const u8, now, held, parts, theirs) };
+    }
+    // SAFETY: the caller's copy, or none.
+    let small = unsafe { copy.as_ref() }.is_some_and(|c| crate::ahead::hold::small(c.len));
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
@@ -645,8 +680,32 @@ unsafe fn piece_at(
         if !differing[(title + from) / PAGE - base] {
             return;
         }
-        // SAFETY: the caller's; title memory, by an address that shows it
-        // (`beside`) or the title's own.
+        if late {
+            // (What is the title's again by now is in `held` as in `now`
+            // after this: nothing of it is put.)
+            // SAFETY: the caller's; title memory, by an address that shows
+            // it (`beside`) or the title's own.
+            let _kept = unsafe { crate::ahead::newer::keep(into.wrapping_add(from) as *const u8, now.add(from), held.add(from), n) };
+            #[cfg(feature = "diagnostics")]
+            if let Some((a, b)) = _kept {
+                crate::ahead::trail::note(crate::ahead::trail::What::Left, title + from + a, b - a, crate::host::landed());
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::ahead::trail::on() {
+            // SAFETY: the caller's.
+            let (is, was) = unsafe { (std::slice::from_raw_parts(now.add(from), n), std::slice::from_raw_parts(held.add(from), n)) };
+            if let Some(a) = is.iter().zip(was).position(|(i, w)| i != w) {
+                let b = is.iter().zip(was).rposition(|(i, w)| i != w).unwrap_or(a);
+                crate::ahead::trail::note(
+                    crate::ahead::trail::What::Put,
+                    title + from + a,
+                    b + 1 - a,
+                    crate::host::landed() << 1 | u64::from(late),
+                );
+            }
+        }
+        // SAFETY: as above.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
@@ -672,6 +731,9 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            if small {
+                crate::ahead::hold::put_all(title + from, n);
+            }
             if beside.is_some() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)
@@ -683,6 +745,9 @@ unsafe fn piece_at(
             }
         }
     });
+    if beside.is_none() && dwords > 0 {
+        crate::host::early::landed(title, end);
+    }
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the

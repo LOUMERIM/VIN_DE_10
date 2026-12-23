@@ -107,6 +107,21 @@ fn placed_order() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
 }
 
+/// Whether a submission is cut between a copy at its place and a later list
+/// that reads what it writes on the CPU ([`cut_for`]; off by default).
+fn placed_cut() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PLACED_CUT") {
+        return on;
+    }
+    // Read here: the cut behind a copy at its place.
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_CUT"))
+}
+
+/// Since the last frame line: submissions cut for [`placed_cut`].
+static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
@@ -477,8 +492,13 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
 /// that what reads or writes the bytes of a copy at its place in an earlier
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
 /// its own, behind that copy.
+///
+/// And with `VICTORY_PLACED_CUT=1`: in front of the first list that reads on
+/// the CPU what a copy at its place in an earlier one writes, where that has
+/// to wait for flights ([`place::reader`]). In a submission of its own that is
+/// a read of what a flight writes, as the others.
 pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
-    if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
+    if stage() == 0 || !relay_exact() || !(placed_order() || placed_cut()) || runs.len() < 2 {
         return None;
     }
     // (Most submissions have none.)
@@ -488,6 +508,16 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
+    if placed_cut()
+        && let Some((copy, by)) = place::reader(runs, &written)
+        && copy.0 < by.0
+    {
+        CUTS.fetch_add(1, Ordering::Relaxed);
+        return Some(by.0);
+    }
+    if !placed_order() {
+        return None;
+    }
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
@@ -855,7 +885,10 @@ impl Host {
                     reads.push(read);
                 }
                 match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                    To::Copy(to, dst) => {
+                        crate::ahead::copies::left_to_landing(op.from.0.span(), to.span(), *dst, op.len);
+                        writes.push((&to.buffer, to.offset(*dst as u64), op.at, len));
+                    }
                     To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
                     To::Slot(..) => {}
                 }
@@ -942,15 +975,21 @@ pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited; {:.2} cut in front of a reader of a copy at its place \
+         (VICTORY_PLACED_CUT)",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        CUTS.swap(0, Ordering::Relaxed) as f64 / frames,
     );
     #[cfg(feature = "diagnostics")]
     {
+        let waited = place::WAITED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        for (what, n) in waited {
+            tracing::info!("waited for flights for a copy at its place, per frame: {:.2} {what}", n as f64 / frames);
+        }
         let r: Vec<f64> = place::READERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if r.iter().any(|&n| n > 0.0) {
             tracing::info!(

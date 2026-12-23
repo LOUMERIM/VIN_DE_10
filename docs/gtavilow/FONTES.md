@@ -1,6 +1,6 @@
 # Fontes externas: onde procurar e o que já se achou
 
-_Atualizado em 2026-12-19._ **Em 03/12 o GitHub tirou do ar por DMCA o `nvidia` (trustno1-coder), o `dexnom`, o
+_Atualizado em 2026-12-21._ **Em 03/12 o GitHub tirou do ar por DMCA o `nvidia` (trustno1-coder), o `dexnom`, o
 `rx580` e o `razda`; o `vktory` sumiu. Em 05/12 também não existem mais o `jaxe`, o `eikkapine` (victory-amd) e o
 `foxhound`.** As refs locais desses remotos ficam (um fetch que falha não as apaga); o
 `nvidia` segue no Forgejo (remoto `nvfj`). O nosso `vilowka` também está no GitHub. Guia para achar correções nos outros forks do VIctory sem reler tudo.
@@ -782,3 +782,32 @@ os patches do Radicle vêm com `+refs/namespaces/*:refs/rad/pengvin/*`).
     vez de perguntar ao kernel. Aqui isso cortaria write watch e guardas onde os hooks cobrem, mas os hooks são do exe
     deles (endereços e bytes conferidos), e só valeria medindo antes quanto dos nossos refreshes esses sites cobrem.
 
+## Revisão de 2026-12-21: todas as fontes, a pedido do usuário
+
+Fetch de 22 remotos. Mudaram o `vodkardna` (`main` `d1d41b3c4`, v1.5.0-pre.2, e o ramo `sting/serene-bell-6ys5qu`), o
+`nomesh` (`vodka-dev` `30f6f9ee9`, "Legacy" v0.8.11) e o `pengvin` (0.3.1, `2aba0df3a`). O `vodka` está igual ao de 19/12.
+`avatarmanz` e `belobug` seguem em 502; `larp`, `larpcity` e `reterry` em 403; o `minixs` não existe mais.
+Só o código foi lido, nada deles foi executado.
+
+**Nada a portar para os 20 fps:**
+
+- `vodkardna` `3a3b2f31e` traz os passes do tradutor do VODKA 0.8.1 (desvios em volta de iluminação que nenhuma lane usa,
+  perfis por shader, rematerialização: 28 mil linhas). A medida deles, com tudo junto, é 53,4 contra 52,5 fps numa RX 7900
+  XTX, dentro da variação entre as rodadas deles (54,2 e 52,5). É afinado para ondas de 32.
+- O `nomesh` 0.8.10–0.8.11 mexe no fallback de mesh (despacho único largo, só índices com o vertex shader recalculando os
+  vértices, do `oldwolf` `84b3f22a8`). O nosso já teve essa forma medida, sem ganho (`VICTORY_MESH_VS`, DECISIONS).
+- O `pengvin` 0.3.1 é mods, instalador e Linux.
+
+**A mesma ideia que a nossa, por outro caminho:** para placas só com ondas de 64 (Vega), o `nomesh` reescreveu à mão um
+shader (`07c93bfb77fecebb`) em que cada metade da onda de 64 responde por uma onda de 32 do console (`7d7d73ea6`). O nosso
+faz isso no tradutor, para todo programa que caiba (`VICTORY_WAVE_PAIRS`), sem shader do jogo reescrito.
+
+**Para a fase de estabilizar e da VRAM:**
+
+- **Debaixo d'água em placas só com ondas de 64 e sem RT**: o passe de pixel `68c114bb68fd1528` compõe com texturas que
+  despachos indiretos de zero grupos deixam sem escrever, e a cena some; eles pulam o passe (`7d7d73ea6`, issue #178 do
+  `vodka-legacy`). Conferir aqui quando se testar o mergulho.
+- **Heaps de texturas de até 512 MiB** (`vodkardna` `c020da70c`): heaps maiores fazem o Windows tirar da VRAM um bloco
+  inteiro. Conferir o tamanho dos nossos quando a VRAM voltar a ser o assunto.
+- **Buffers esparsos na Vega** (`nomesh` `cca323036`): a fila de cópia trava em buffers reservados com barreiras antigas;
+  eles passaram a buffers inteiros. Não vimos essa trava na RX 580.

@@ -1,6 +1,9 @@
 # Estado atual
 
-_Atualizado em 2026-12-20, noite (D-071: escala 0,4 no perfil low, escolha do usuário; release v0.2.0 do VIN_DE_10)._
+_Atualizado em 2026-12-22, 23:30 (D-081 a D-083: 20 fps parado, 40 min com movimento sem queda; v0.3.0 do VIN_DE_10 sai disto)._
+
+**Agora:** otimizar rumo aos 30 fps sem mexer em pedestres e trânsito; a estabilidade (troca de região, S14) vem depois dos 30
+travados (ordem do usuário, 22/12). Suspeitas e passos em [SUSPEITAS.md](SUSPEITAS.md).
 
 **Branch de trabalho:** `fase/1-unificacao`. Build diag atual: o da ponta (item 69), tradutor versão 5, chave padrão aquecida em 08/12.
 **Fases:** 0 fechada (repo privado no ar: LOUMERIM/ViLowka) · 1 em boa parte feita · 2 com a telemetria pronta ·
@@ -463,8 +466,16 @@ _Atualizado em 2026-12-20, noite (D-071: escala 0,4 no perfil low, escolha do us
     streaming (`VICTORY_TILE_HEAP_MB`); `lite`/`lobomfz` trazem cortes de CPU na thread que envia e na varredura.
 
 ## Próximo (nesta ordem)
+0000000000000. **22/12 (D-072 a D-080, MEASUREMENTS 21–22/12).** O perfil low foi de ~14,2 para **~19–19,8 fps** no mundo: o título
+   avisado um quadro antes, duas ondas do console numa da placa, envio/present/uploads em threads próprias, uma preparação para
+   todas as filas, tabelas copiadas de uma vez, o passe dos raios fora. A queda que o aviso adiantado trazia tem causa vista e
+   conserto (`VICTORY_LATE_KEEP`, D-077, refeito à noite: o da tarde caiu sob estresse); outra, de um sampler num heap de views, também (D-080). `fin52-d60`: 40 min sem queda
+   com o `play.ps1` como sai. O exe é LTO + `x86-64-v3` (D-078). **A seguir:** ~2 ms de placa para 20 fps (comparações numa fila de
+   compute nossa, ~1,5–2 ms, complexo); por que o título tem samplers num heap de views
+   (o aviso no console diz o slot); as pausas de 6 e 42 s da tarde (monitor desligado?).
 000000000000. **20/12, noite (3) (D-071).** A escala 0,4 entrou no perfil low (o usuário escolheu e pediu para não mexer
-   mais nisso). Release v0.2.0 do VIN_DE_10 com todo o trabalho até aqui (pedido do usuário).
+   mais nisso). **Release v0.2.0 do VIN_DE_10 publicado** (https://github.com/LOUMERIM/VIN_DE_10/releases/tag/v0.2.0,
+   árvore `690f7ec`, zip anexado): o exe do zip deu 14,20 fps no perfil low (MEASUREMENTS 20/12 noite (3)).
 00000000000. **20/12, noite (2) (MEASUREMENTS 20/12 noite (2), D-070).** `VICTORY_GUARD_HOT` não muda nada (7 de ~290
    blocos achados quentes); alargar a folga para 200 ms dobra as cópias para a placa e tira 11 % (desfeito).
    `VICTORY_THIN_PRIORITY=-1`: as esperas do título nas travas caem 40 %, fps igual: fica desligada. A passada do heap

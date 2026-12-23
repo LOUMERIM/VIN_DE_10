@@ -164,6 +164,8 @@ fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
 /// process goes (`VICTORY_LANE_CORE=1`): nothing else of it runs on the
 /// core's two threads. It was the one a frame waited for (94 % of it in a
 /// street), and shared its core's units with whatever ran beside it.
+/// On a processor whose cores are all alike too (it did nothing there: no
+/// thread asked, so nothing was settled).
 fn lane_core() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
@@ -246,10 +248,170 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// `VICTORY_HELPERS_ABOVE`: which of the threads named to this module run
+/// above the normal priority, as the submitting thread does: 0 (the default)
+/// none more; 1: those a frame waits for one by one and those they share
+/// their work with (landing, the heaps' records, refreshes); 2: also those
+/// that share the rest of a landing's and the records' work. Never those that
+/// translate the title's lists.
+///
+/// On a processor whose every thread is busy (6 cores: ~9 of 12 logical ones
+/// at work in the world, half of it lists translated) a helper woken at the
+/// normal priority stands until some other thread's turn ends: on the RX 580
+/// PC a job given by the submitting thread began up to 12 ms late, the
+/// landing's and the records' up to 17 (timeline of 2026-12-20: 12 ms of a
+/// frame's chain were threads woken and not running yet). Their jobs are
+/// short; what they push aside is work ahead of the frame.
+/// (A/B-able with `VICTORY_AB=<s>,VICTORY_HELPERS_ABOVE`: 1 against 0.)
+fn helpers_above() -> u32 {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HELPERS_ABOVE") {
+        return u32::from(on);
+    }
+    static ABOVE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ABOVE.get_or_init(|| {
+        let above = std::env::var("VICTORY_HELPERS_ABOVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if above > 0 {
+            tracing::info!(above, "threads a frame waits for run above the normal priority (VICTORY_HELPERS_ABOVE)");
+        }
+        above
+    })
+}
+
+/// `VICTORY_LANE_PRIORITY` (1 or unset: as it was): the priority of the
+/// submitting thread and of those its refreshes are shared with, 2 (the
+/// highest a thread usually has) or 15 (before all others of the process).
+/// The title's twelve threads for jobs run at 2 and take a processor from ours,
+/// at 1, whenever they wake; the frame waits for ours.
+/// (A/B-able: `VICTORY_LANE_PRIORITY_AB`, 15 or the number set, against 1.)
+fn lane_priority() -> i32 {
+    static ASKED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_LANE_PRIORITY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1));
+    #[cfg(feature = "diagnostics")]
+    match crate::ab::pick("VICTORY_LANE_PRIORITY_AB") {
+        Some(true) => return if asked > 1 { asked } else { 15 },
+        Some(false) => return 1,
+        None => {}
+    }
+    asked
+}
+
+/// The priority of the thread `what` of kind `from` ([`ask`]).
+fn priority_of(what: &str, from: u32) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    let lane = lane_priority();
+    if lane > 1 && matches!(what, "victory-submit" | "victory-wide") {
+        return lane;
+    }
+    if what == "victory-submit" || raises(helpers_above(), what, from) { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL }
+}
+
+/// Whether [`helpers_above`] `above` raises the thread `what` of kind `from`
+/// ([`ask`]).
+fn raises(above: u32, what: &str, from: u32) -> bool {
+    what != "victory-list" && above > 0 && from <= above + 1
+}
+
+/// Diagnostics: the threads [`helpers_above`] may raise (a handle, name, kind),
+/// for its phases of `VICTORY_AB`.
+#[cfg(feature = "diagnostics")]
+static HELPERS: std::sync::Mutex<Vec<(usize, String, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Diagnostics: [`helpers_above`] changed (`VICTORY_AB`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn settle_helpers() {
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    for (thread, what, from) in HELPERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: a handle kept open.
+        unsafe { SetThreadPriority(*thread as _, priority_of(what, *from)) };
+    }
+}
+
+/// The priority of the title's threads that record its lists, if they are to
+/// have another than the title gave them (`VICTORY_RECORDERS_PRIORITY`: 1
+/// above normal, 2 highest; unset or 0: as they are).
+///
+/// The title's main thread (above normal) waits for five threads (normal) that
+/// record, its jobs' twelve run at the highest priority, and ours that
+/// translate the lists at the normal one: with every processor thread taken, a
+/// recorder that was woken, or whose turn ended with the main thread waiting
+/// for it, stood for milliseconds (some 5 ms of a frame's chain in the timeline
+/// of 2026-12-22).
+fn recorders_priority() -> i32 {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_RECORDERS_PRIORITY") == Some(false) {
+        return 0;
+    }
+    static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        std::env::var("VICTORY_RECORDERS_PRIORITY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).clamp(0, 2)
+    })
+}
+
+/// Diagnostics: the threads that record (a handle, the title's priority), for
+/// the phases of `VICTORY_AB`.
+#[cfg(feature = "diagnostics")]
+static RECORDERS: std::sync::Mutex<Vec<(usize, i32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Called by a thread of the title that resets a list to record it.
+pub(crate) fn records() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    thread_local! {
+        static KNOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if KNOWN.replace(true) {
+        return;
+    }
+    // SAFETY: this thread's own priority.
+    let was = unsafe { GetThreadPriority(GetCurrentThread()) };
+    let priority = recorders_priority();
+    if was < priority {
+        // SAFETY: as above.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
+        // SAFETY: as above.
+        let id = unsafe { GetCurrentThreadId() };
+        tracing::info!(id, was, priority, "a thread of the title's records lists");
+        if crate::ab::bit("VICTORY_RECORDERS_PRIORITY").is_some() {
+            // SAFETY: our own process's thread; the handle stays open.
+            let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id) };
+            if !thread.is_null() {
+                RECORDERS.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, was));
+            }
+        }
+    }
+}
+
+/// Diagnostics: [`recorders_priority`] changed (`VICTORY_AB`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn settle_recorders() {
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    let priority = recorders_priority();
+    for (thread, was) in RECORDERS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: a handle kept open.
+        unsafe { SetThreadPriority(*thread as _, priority.max(*was)) };
+    }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_SET_LIMITED_INFORMATION,
     };
+    if raises(helpers_above(), what, from) || lane_priority() > 1 && priority_of(what, from) > 1 {
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority_of(what, from)) };
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_HELPERS_ABOVE").is_some() || crate::ab::bit("VICTORY_LANE_PRIORITY_AB").is_some() {
+        // SAFETY: our own thread; the handle stays open.
+        let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+        if !thread.is_null() {
+            HELPERS.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what.to_owned(), from));
+        }
+    }
     if stage() < from {
         return;
     }
@@ -260,8 +422,13 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for, unless the submitting
+    // thread is to have a core to itself ([`lane_core`]), fast or not.
+    #[cfg(feature = "diagnostics")]
+    let changes = crate::ab::bit("VICTORY_LANE_CORE").is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let changes = false;
+    if fast.is_empty() && !changes && !lane_core() {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -272,7 +439,36 @@ fn ask(what: &str, from: u32) {
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "victory-submit"));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    if !fast.is_empty() {
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
+}
+
+/// Whether the thread that has this runs before all others of the process,
+/// and what priority it had.
+#[derive(Default)]
+pub(crate) struct First(Option<i32>);
+
+impl First {
+    /// Has the calling thread run before the others from now on, or as it
+    /// did.
+    pub(crate) fn settle(&mut self, first: bool) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        // SAFETY: plain calls on this thread's own handle.
+        unsafe {
+            match (first, self.0) {
+                (true, None) => {
+                    self.0 = Some(GetThreadPriority(GetCurrentThread()));
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                }
+                (false, Some(had)) => {
+                    self.0 = None;
+                    SetThreadPriority(GetCurrentThread(), had);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +486,14 @@ mod tests {
         assert!(fast_by_class(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn helpers_are_raised_by_kind_and_lists_never() {
+        assert!(!raises(0, "victory-relay", 1));
+        assert!(raises(1, "victory-relay", 1) && raises(1, "victory-wide", 2));
+        assert!(!raises(1, "victory-records", 3) && raises(2, "victory-records", 3));
+        assert!(!raises(2, "victory-list", 3));
     }
 
     const MB: u32 = 1 << 20;

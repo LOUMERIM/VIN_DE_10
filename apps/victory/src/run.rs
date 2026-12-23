@@ -192,6 +192,13 @@ pub fn run(
         println!("wrapped        {skipped} imports of {} (VICTORY_BVH_SKIP)", victory_hle::bvh_skip::DLL);
     }
     if execute {
+        // What went into title memory near the place it ends at, if it
+        // does (`VICTORY_TRAIL=1`).
+        #[cfg(feature = "diagnostics")]
+        {
+            victory_gpu::trail_image_at(image.base() as usize);
+            victory_loader::at_unhandled(victory_gpu::tell_trail);
+        }
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
