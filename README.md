@@ -37,7 +37,7 @@ jogo. As opções vão em `-More @{ NOME = 'valor'; ... }`, e aí o comando é c
 powershell -ExecutionPolicy Bypass -Command "& .\scripts\play.ps1 -Exe '<pasta da sua cópia>\game_scarlett_master.exe' -Profile low -More @{ VICTORY_STEADY = '30'; VICTORY_STEADY_FILL = '12' }"
 ```
 
-- `VICTORY_STEADY = '30'; VICTORY_STEADY_FILL = '12'`: **quadros gerados**, 30 imagens por segundo na janela (v0.4.0). Custam ~2 fps
+- `VICTORY_STEADY = '30'; VICTORY_STEADY_FILL = '12'`: **quadros gerados** (experimental), 30 imagens por segundo na janela (v0.4.0). Custam ~2 fps
   dos quadros do jogo e um pouco de atraso no controle.
 - `VICTORY_RENDER_SCALE = '0.5'`: imagem mais nítida, ~6 % a menos de fps.
 - `VICTORY_CROWD = '0.5'` e `VICTORY_TRAFFIC = '0.5'`: metade das pessoas e dos carros (+4 %).
@@ -60,8 +60,8 @@ São os quadros que o jogo faz, pela média de cada trecho, no mesmo roteiro com
 uma rodada de 40 minutos da v0.3.0, uma de 40 do zip desta versão e uma de 16 dele com quadros gerados. Com eles, **a janela
 mostrou 30,0 imagens por segundo** na cela, no corredor e na loja; nas cenas a caminho dela houve quatro paradas, a maior de 0,9 s.
 
-**Estabilidade:** uma trava da placa em 107 rodadas (28 horas) desde 28/12, quando as duas proteções entraram; a causa dessa ainda não foi
-achada. A v0.3.0 tem os dois defeitos protegidos aqui: troque por esta.
+**Estabilidade**, desde 28/12, quando as duas proteções entraram: sem quadros gerados, nenhuma trava da placa em 9,5 horas (34 rodadas);
+com eles, uma em 18,6 horas (73 rodadas), de causa ainda não achada. A v0.3.0 tem os dois defeitos protegidos aqui: troque por esta.
 
 **O que ainda não está bom:** paradas de 0,4 a 1,8 s ao chegar a lugares novos; mãos e mangas rasgadas nos quadros gerados quando o
 quadro do jogo demora muito; e o antebraço de um guarda, no começo, que às vezes sai com cores erradas.
@@ -192,7 +192,7 @@ VIN_DE_10 is a fork of VIctory, the compatibility layer that runs the Xbox Serie
 - **Goals:** a steady 20 fps from the title on the low profile, and 30 pictures a second on screen with generated frames.
 - **Today (v0.4.0):** 19–20 fps from the title in the first region and ~15 in the store, at a 0.4 render scale; optionally 30 pictures a
   second on screen with frames generated between them (17–18 and ~14 from the title then). Arriving at new places still stalls for
-  0.4–1.8 s. One GPU hang, its cause not yet known, in 107 runs (28 h) since two causes were closed; v0.3.0 has both. The exe needs a CPU with AVX2.
+  0.4–1.8 s. Since two causes of GPU hangs were closed (v0.3.0 has both): none in 9.5 h without generated frames, one in 18.6 h with them. The exe needs a CPU with AVX2.
 - **Releases:** a zip with `victory.exe` and the scripts. Add the Agility SDK 1.618.5 (`D3D12Core.dll` and
   `d3d12SDKLayers.dll` from the `Microsoft.Direct3D.D3D12` 1.618.5 NuGet package) under `.local\agility\1.618.5\`, then run
   `scripts\play.ps1 -Exe <your copy's game_scarlett_master.exe> -Profile low`.
