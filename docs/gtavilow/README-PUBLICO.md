@@ -60,8 +60,8 @@ São os quadros que o jogo faz, pela média de cada trecho, no mesmo roteiro com
 uma rodada de 40 minutos da v0.3.0, uma de 40 do zip desta versão e uma de 16 dele com quadros gerados. Com eles, **a janela
 mostrou 30,0 imagens por segundo** na cela, no corredor e na loja; nas cenas a caminho dela houve quatro paradas, a maior de 0,9 s.
 
-**Estabilidade:** nenhuma trava da placa em 105 rodadas (27,7 horas) desde 28/12, quando as duas proteções entraram. A v0.3.0 tem os
-dois defeitos: troque por esta.
+**Estabilidade:** uma trava da placa em 107 rodadas (28 horas) desde 28/12, quando as duas proteções entraram; a causa dessa ainda não foi
+achada. A v0.3.0 tem os dois defeitos protegidos aqui: troque por esta.
 
 **O que ainda não está bom:** paradas de 0,4 a 1,8 s ao chegar a lugares novos; mãos e mangas rasgadas nos quadros gerados quando o
 quadro do jogo demora muito; e o antebraço de um guarda, no começo, que às vezes sai com cores erradas.
@@ -88,7 +88,7 @@ O caminho até aqui:
 | 22/12 | as threads que ajudam a de envio com a mesma prioridade dela; as cópias percorridas uma vez, não três; só as texturas escritas conferidas de novo | −0,8, −0,4 e −1,1 ms por quadro |
 | 22/12 | **v0.3.0**: tudo isso no perfil low, e o exe com LTO e AVX2 | ~20 fps |
 | 23–24/12 | texturas, rostos e cabelos que piscavam ou estouravam por um quadro | imagem |
-| 26–28/12 | as duas causas da trava da placa, achadas e protegidas | estabilidade |
+| 26–28/12 | duas causas da trava da placa, achadas e protegidas | estabilidade |
 | 28/12 | sombreado liso sem barycentrics; salas que sumiam e quadros vermelhos | imagem |
 | 24–30/12 | quadros gerados entre os do jogo (opcional) | 30 imagens por segundo na tela |
 | 31/12 | **v0.4.0**: tudo isso | ver acima |
@@ -192,7 +192,7 @@ VIN_DE_10 is a fork of VIctory, the compatibility layer that runs the Xbox Serie
 - **Goals:** a steady 20 fps from the title on the low profile, and 30 pictures a second on screen with generated frames.
 - **Today (v0.4.0):** 19–20 fps from the title in the first region and ~15 in the store, at a 0.4 render scale; optionally 30 pictures a
   second on screen with frames generated between them (17–18 and ~14 from the title then). Arriving at new places still stalls for
-  0.4–1.8 s. No GPU hang in 105 runs (27.7 h) since the two causes found were closed; v0.3.0 has both. The exe needs a CPU with AVX2.
+  0.4–1.8 s. One GPU hang, its cause not yet known, in 107 runs (28 h) since two causes were closed; v0.3.0 has both. The exe needs a CPU with AVX2.
 - **Releases:** a zip with `victory.exe` and the scripts. Add the Agility SDK 1.618.5 (`D3D12Core.dll` and
   `d3d12SDKLayers.dll` from the `Microsoft.Direct3D.D3D12` 1.618.5 NuGet package) under `.local\agility\1.618.5\`, then run
   `scripts\play.ps1 -Exe <your copy's game_scarlett_master.exe> -Profile low`.

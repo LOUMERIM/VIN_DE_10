@@ -17,7 +17,7 @@ corredor, 14 a 15 na loja. O que falta é a chegada à loja, onde sobram paradas
 | Custo da geração | 3,8 a 4,2 ms por quadro do jogo, com 2 quadros gerados | `what_each_pass_costs` |
 
 **31/12, 09:00: a v0.4.0 está pronta para publicar.** O zip rodou 40 min como sai (19 parado, 20 no corredor, 15 na loja) e 16 min com quadros gerados (30 na tela; 17, 18 e 14 do jogo).
-Nenhuma trava da placa em 105 rodadas (27,7 h) desde 28/12. Contra a v0.3.0, os fps são os mesmos, menos nas cenas a caminho da loja: de 7,7 para 17,5.
+**Uma trava da placa** (`rdf5-k`, 31/12 09:19, causa desconhecida) em 107 rodadas (28 h) desde 28/12. Contra a v0.3.0, os fps são os mesmos, menos nas cenas a caminho da loja: de 7,7 para 17,5.
 
 **O que espera o usuário:** o login no GitHub, para publicar a v0.4.0 e enviar o `vilowka` (nada enviado desde o commit `8d6e14939`), e a escolha de ligar ou não
 `VICTORY_STEADY=30` com `VICTORY_STEADY_FILL=12` no `play.ps1`.

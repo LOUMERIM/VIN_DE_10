@@ -3209,4 +3209,4 @@ o `victory.exe` do zip (`01df674` do VIN_DE_10, código da `524cda584`), da past
 
 Vãos sem quadro gerado: `rel2` 4 (690 a 760 s, o maior de 881 ms), 0 na chegada. Memória do programa na `rel1`: 19.124 MB aos 900 s, 19.183 aos 1.800, 19.247 aos 2.380
 (`mov67-k`: 19.958, 20.783, 21.128). Nenhum erro no console. Placa certa antes e depois. **Travas:** a última foi em 27/12 às 22:39 (`LiveKernelEvent` 141 e `Display` 4101); de
-28/12 00:35 a 31/12 08:54, 105 rodadas e 27,7 h sem nenhuma.
+28/12 00:35 a 31/12 08:54, 105 rodadas e 27,7 h sem nenhuma. **Às 09:19 de 31/12 voltou uma** (`rdf5-k`, 141, aos ~336 s): S65.
