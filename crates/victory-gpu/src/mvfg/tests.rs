@@ -37,6 +37,12 @@ pub(super) fn mark(list: &ID3D12GraphicsCommandList, pass: usize) {
     });
 }
 
+/// One bench at a time. Windows' software adapter, which runs these tests
+/// where there is no card, reads a null pointer of its own once a few queues
+/// are at work together: 4 rounds of 6 here and the CI of v0.4.0 ended so
+/// (2026-12-31), with nothing for the debug layer to say of us.
+static BENCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A device, a list and what runs it.
 struct Bench {
     device: ID3D12Device,
@@ -45,11 +51,14 @@ struct Bench {
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
     ran: u64,
+    _alone: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Bench {
     fn new() -> Option<Bench> {
         let device = crate::host::host()?.device.clone();
+        // (A test that failed says so itself.)
+        let _alone = BENCH.lock().unwrap_or_else(|e| e.into_inner());
         let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
         // SAFETY: plain D3D12 object creation with valid descriptions.
         unsafe {
@@ -57,7 +66,7 @@ impl Bench {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
             let list = device.CreateCommandList(0, kind, &allocator, None).unwrap();
             let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            Some(Bench { device: device.cast().unwrap(), queue, allocator, list, fence, ran: 0 })
+            Some(Bench { device: device.cast().unwrap(), queue, allocator, list, fence, ran: 0, _alone })
         }
     }
 
