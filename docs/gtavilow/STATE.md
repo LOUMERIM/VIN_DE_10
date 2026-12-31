@@ -1,10 +1,9 @@
 # Estado atual
 
-> **30/12, 20:40: 30 na tela pela geração de quadros, com 14 a 19 reais; falta fechar os vãos.** Hoje: `VICTORY_STEADY_FILL=12` baixa as paradas da chegada à loja
-> para 0,4 a 1,8 s; leitores de arquivo com prioridade baixa ficam fora (D-110); nos quadros gerados, faixas pretas (S60, vista no jogo) e sombra parada (S62) e rosto que vira (S63) e pontilhado e listras (S64), só
-> nos quadros guardados) consertadas (D-111). As passadas da noite saíram limpas, placa certa. **De manhã (31/12, das 7 às 20 h):** `bash $TEMP/go27.sh` roda `rdf1-k`
-> e `rdf2-k` (4 leitores em prioridade normal, next241; regra na SUSPEITAS, 30/12 20:03) e `rdf3-k`, que guarda quadros das mãos (S61) em `mvfg\k3`. As três estão
-> no plano com `# HOLD`. Faltam ainda: `target\diag` do usuário, o login dele no GitHub e a escolha da versão (v0.4.0 ou v0.3.1).
+> **31/12, 09:00: a v0.4.0 está pronta e o usuário vai publicá-la** (pediu "Lança a 0.4"; o login no GitHub é dele). Passo a passo e notas em `.local\release-0.4.0\`. O zip rodou
+> 40 min como sai e 16 min com quadros gerados, sem travar (MEASUREMENTS, 31/12). `VICTORY_STEADY=30` vai desligado de fábrica. O `vilowka` também espera o login: tudo desde
+> `8d6e14939`. **Aberto:** 20 quadros reais com a geração ligada (hoje 17 a 19, 14 na loja), as paradas nas cenas a caminho da loja e na chegada (S14; `rdf4-k` e `rdf5-k`
+> decidem os 4 leitores), as mãos nas paradas longas (S61).
 
 > **28/12, 18:55: resultado das três rodadas da next214 (otimizada da `87c2dae68`).** Sem trava, placa certa. **O conserto do cabelo (D-101) não resolve no jogo:**
 > 7 estouros com ele e 7 sem. **Quadros reais: 19,2 na cela e no corredor, 12,7 na chegada à loja, 15,5 na loja:** os 20 não estão seguros. O que falta

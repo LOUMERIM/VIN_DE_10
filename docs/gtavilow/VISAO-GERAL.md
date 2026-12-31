@@ -1,4 +1,4 @@
-# Visão geral do desempenho (30/12/2026, 21:58)
+# Visão geral do desempenho (31/12/2026, 09:00)
 
 ## Onde estamos em 30/12
 
@@ -16,9 +16,11 @@ corredor, 14 a 15 na loja. O que falta é a chegada à loja, onde sobram paradas
 | Geração: mãos rasgadas nas paradas longas | aberta; a `rdf3-k` guarda os quadros | S61 |
 | Custo da geração | 3,8 a 4,2 ms por quadro do jogo, com 2 quadros gerados | `what_each_pass_costs` |
 
-**O que espera o usuário:** o login no GitHub (nada enviado desde o commit `8d6e14939`), a escolha entre v0.4.0 completa e v0.3.1 só com a proteção, e o que entra no
-`play.ps1` (`VICTORY_STEADY=30` com `VICTORY_STEADY_FILL=12`). **O que espera o Claude:** trocar a `target\diag` do usuário, que ainda é de antes das proteções da trava,
-assim que a next241 passar nas rodadas de 31/12.
+**31/12, 09:00: a v0.4.0 está pronta para publicar.** O zip rodou 40 min como sai (19 parado, 20 no corredor, 15 na loja) e 16 min com quadros gerados (30 na tela; 17, 18 e 14 do jogo).
+Nenhuma trava da placa em 105 rodadas (27,7 h) desde 28/12. Contra a v0.3.0, os fps são os mesmos, menos nas cenas a caminho da loja: de 7,7 para 17,5.
+
+**O que espera o usuário:** o login no GitHub, para publicar a v0.4.0 e enviar o `vilowka` (nada enviado desde o commit `8d6e14939`), e a escolha de ligar ou não
+`VICTORY_STEADY=30` com `VICTORY_STEADY_FILL=12` no `play.ps1`.
 
 ## Como estava em 23/12, de madrugada
 

@@ -3190,3 +3190,23 @@ Fica como estava (`handles`).
 | 2.050–2.640 (loja, parado) | 13,6 | 13,9 | 11,8 | 16 de 564 |
 
 Memória do programa: 19.423 MB (960 s), 19.401 (1.800 s), 19.387 (2.600 s). Livre no PC ~1 GB. Na placa 6.975 a 6.983 MB de 7.367.
+
+## 2026-12-31, manhã: a v0.4.0 rodada do zip
+
+Quadros reais por segundo, média do trecho (`$TEMP/fpsr.py`, contagem de quadros do `memwatch.csv`), no roteiro da `mov67-k` (andando desde os 300 s). `rel1` e `rel2`:
+o `victory.exe` do zip (`01df674` do VIN_DE_10, código da `524cda584`), da pasta extraída, com o `play.ps1` como sai; `rel2` com `VICTORY_STEADY=30` e `VICTORY_STEADY_FILL=12`.
+
+| Trecho | v0.3.0 (`mov67-k`) | v0.4.0 (`rel1`, 40 min) | com quadros gerados (`rel2`, 16 min) | idem e 4 leitores (`rdf1-k`, `rdf2-k`, next241) |
+|---|---|---|---|---|
+| 180–300 s, parado | 19,1 | 18,8 | 17,2 | 17,2 e 17,4 |
+| 300–450 s, cela | 17,0 | 17,4 | 16,4 | 16,3 e 16,1 |
+| 450–690 s, corredor | 19,6 | 20,2 | 18,3 | 18,8 e 19,1 |
+| 690–760 s, cenas a caminho da loja | 7,7 | 17,5 | 13,7 | 17,3 e 15,0 |
+| 760–900 s, chegada | 13,7 | 14,4 | 14,4 | 14,3 e 14,5 |
+| 900–1.200 s, loja (950 s nas curtas) | 14,7 | 15,1 | 13,8 | 13,6 e 13,4 |
+| 1.200–1.800 s, loja | 15,7 | 15,4 | | |
+| 1.800–2.390 s, loja | 16,2 | 14,9 | | |
+
+Vãos sem quadro gerado: `rel2` 4 (690 a 760 s, o maior de 881 ms), 0 na chegada. Memória do programa na `rel1`: 19.124 MB aos 900 s, 19.183 aos 1.800, 19.247 aos 2.380
+(`mov67-k`: 19.958, 20.783, 21.128). Nenhum erro no console. Placa certa antes e depois. **Travas:** a última foi em 27/12 às 22:39 (`LiveKernelEvent` 141 e `Display` 4101); de
+28/12 00:35 a 31/12 08:54, 105 rodadas e 27,7 h sem nenhuma.
