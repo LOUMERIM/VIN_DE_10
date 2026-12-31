@@ -471,6 +471,8 @@ pub(crate) fn queued() -> u64 {
 pub(crate) fn behind_line(frames: f64) {
     if behind::on() {
         crate::list::thin::line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::born::line(frames);
         behind::line(frames);
     }
 }
@@ -563,12 +565,21 @@ extern "system" fn release(this: This) -> u32 {
     left
 }
 
+/// The command lists the title has sent since the start.
+static LISTS_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// [`LISTS_SENT`].
+pub(crate) fn lists_sent() -> u64 {
+    LISTS_SENT.load(Ordering::Relaxed)
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    LISTS_SENT.fetch_add(u64::from(count), Ordering::Relaxed);
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
@@ -1088,7 +1099,7 @@ fn frame_ends() {
             crate::cores::settle();
         }
     }
-    if let Some(on) = crate::ab::pick("VICTORY_HELPERS_ABOVE") {
+    if let Some(on) = crate::ab::pick("VICTORY_HELPERS_ABOVE").or_else(|| crate::ab::pick("VICTORY_HELPERS_ABOVE_2")) {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
             crate::cores::settle_helpers();

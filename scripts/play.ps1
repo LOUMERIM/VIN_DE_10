@@ -2,7 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Console      console profile (series-x or series-s)
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
-# -LowMemory    for 8 GB VRAM cards (disables texture pool, caps stage at 64 MB)
+# -LowMemory    for 8 GB VRAM cards (disables texture pool, caps stage at 64 MB; the low profile keeps the pool)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
 # -Build        target\diag (the default, the build all measurements are of) or target\release
@@ -85,6 +85,16 @@ if ($Profile -eq 'low') {
     # and model was drawn, the card at ~6.5 GB and the PC's memory shared with it 4.3 GB against 5.6.
     $settings.VICTORY_UPSCALER = '6'
     $settings.VICTORY_LEVELS_ON_DEMAND = '0'
+    # Textures cut from blocks after all, small ones too (-LowMemory above keeps them out), and the CPU side of buffers
+    # that have a copy on the card in plain memory, which Windows can page out (D-100, 2026-12-28). It is the setting the
+    # card's hang was shown gone in: 120 minutes in three runs; without the blocks it hung after 392 s on 2026-12-27,
+    # before the last two protections. A texture with memory of its own took ~1 ms to make: at the office's arrival 14.2
+    # real fps against 5.7 (pool2-k); with the plain CPU side as well, 5.1 GB of PC memory shared with the card against
+    # 7.1 (pool3-k). The card is ~780 MB fuller.
+    # -More @{VICTORY_TEXTURE_POOL='0'; VICTORY_POOL_SMALL='0'; VICTORY_BUFFER_PLAIN='0'}: as before.
+    $settings.VICTORY_TEXTURE_POOL = '1'
+    $settings.VICTORY_POOL_SMALL = '1'
+    $settings.VICTORY_BUFFER_PLAIN = '1'
     # The world drawn at 0.4 of the screen and scaled up by the title's upscaler (D-071, the user's
     # choice on 2026-12-20, not to be revisited): 14.14/14.19 fps against 13.38 at 0.5 (rs40-k).
     $settings.VICTORY_RENDER_SCALE = '0.4'
@@ -286,6 +296,10 @@ if ($Profile -eq 'low') {
     $settings.VICTORY_QUIET_WAIT = '1'
     $settings.VICTORY_TELL_FIRST = '1'
     $settings.VICTORY_TELL_AHEAD = '1'
+    # What the title writes in its descriptor heaps after such a telling is shown when the card is done with the frame told
+    # early. Without it shaders found a buffer's descriptor where a texture's was, and the card hung (D-094). Never 0 while
+    # VICTORY_TELL_AHEAD is 1.
+    $settings.VICTORY_SLOTS_LATER = '1'
     # Compute programs of the title's 32-lane waves run two waves in one of the card's 64 lanes where the translator can
     # (lamp shadows and others; the idea and part of the code from avatarmanz PR 363): -2.4 ms a frame.
     $settings.VICTORY_WAVE_PAIRS = '1'
@@ -322,6 +336,14 @@ if ($Profile -eq 'low') {
     # the textures it wrote into looked at again, not all of them (D-083): -0.4 (+-0.3) and -1.1 ms (+-0.3).
     $settings.VICTORY_PLAN_UNION = '1'
     $settings.VICTORY_TEXTURES_KEPT = '1'
+    # The buffers that lists' copies go through are kept for the next copy (D-084): made anew, five a frame held the threads
+    # that translate lists 26-31 ms. -1.6 ms a frame (+-0.2, the median). And a buffer view of the heap that shows something is
+    # looked at again for no write after 64 frames, not 16: -1.0 ms (+-0.2).
+    $settings.VICTORY_KEEP_COPY_BUFFERS = '1'
+    $settings.VICTORY_HEAP_ROUND = '64'
+    # Of a table made for a draw, the slots its shader's code never reads (some 20,000 of 52,000 a frame) are not made
+    # (D-086): -0.4 ms a frame (+-0.2, the median).
+    $settings.VICTORY_NAMED_SLOTS = '1'
     # One preparation takes parts of all the title's queues together, and behind a step only what it wrote is brought up to
     # date again (D-076): -2.4 and -2.3 ms a frame. The three after them: -0.6, -0.7 and -0.3, about what can be measured.
     $settings.VICTORY_JOIN_QUEUES = '1'
@@ -333,6 +355,16 @@ if ($Profile -eq 'low') {
     # Told early, the title gives back or takes anew memory the card has not written yet: the card's bytes stay out of what
     # it wrote since, though it be as it was before. Without it the title now and then ended in its own page allocator (D-077).
     $settings.VICTORY_LATE_KEEP = '1'
+    # And of the memory it gives out anew every frame, a block of 64 KiB it wrote in since is its own, whole: where it wrote
+    # what was there before (a matrix's zeros), nothing else tells. Without it the world seen through a window was garbage
+    # for a frame, in some two of a hundred (D-088).
+    $settings.VICTORY_LATE_BLOCK = '1'
+    # The same for what the title copies in beside the guard, which leaves the block closed: without it Lucia's hair burst
+    # and polygons as large as the room stood for a frame, 21 times in 8.5 minutes; with it never in 17 (D-106).
+    $settings.VICTORY_LATE_MARKS = '1'
+    # What the title copies on the card is known by the bytes, not by the block: older bytes no longer go up over what a shader
+    # wrote beside them. Without it the skin of a face, or a whole character, was gone or burst for a frame (D-092). ~0.7 ms.
+    $settings.VICTORY_COPY_RECORDS = '1'
     # (On by default in every profile since 2026-11-29, ported from foxhound: VICTORY_PRELUDE_POOL, host
     # lists give their prelude back at reset; VICTORY_ROOM_REAL, no new textures with the card's memory
     # within 256 MB of its budget. -More @{VICTORY_PRELUDE_POOL='0'} or @{VICTORY_ROOM_REAL='0'}: as before.)

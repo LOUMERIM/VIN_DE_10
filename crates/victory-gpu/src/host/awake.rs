@@ -11,6 +11,13 @@
 //! card is never idle. Nothing is sent once no submission has gone out for
 //! a quarter of a second (a title that stands still; not a menu, which goes on
 //! drawing: the system's counter shows the compute queue at 100 % there too).
+//!
+//! That holds the clock of the card's core. The one of its memory still went
+//! between 1,750, 1,000 and 300 MHz dozens of times a run on the RX 580
+//! (2026-12-25), with the title drawing. `VICTORY_CARD_AWAKE=memory` (or
+//! `memory:N`, N groups at once, 2 if not said) has the groups read 64 MB of
+//! the card's memory all over instead of counting, for that one to stay up
+//! too: a test of whether the card fails where the memory's clock changes.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +40,26 @@ void main(uint3 id : SV_DispatchThreadID) {
     sum.Store(id.x * 4u, x);
 }
 "#;
+
+/// The same for the memory: reads far apart, which no cache holds.
+const READ: &str = r#"
+#define RS "UAV(u0), UAV(u1)"
+RWByteAddressBuffer sum : register(u0);
+RWByteAddressBuffer far : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID) {
+    uint x = id.x * 7919u + 1u;
+    uint4 all = 0;
+    [loop] for (uint i = 0; i < 2000u; i++) {
+        x = x * 1664525u + 1013904223u;
+        all += far.Load4((x >> 4) & 0x3fffff0u);
+    }
+    sum.Store((id.x & 63u) * 4u, all.x ^ all.y ^ all.z ^ all.w);
+}
+"#;
+/// Bytes read by [`READ`].
+const FAR: u64 = 64 << 20;
 
 /// Quiet this long after the last submission.
 const QUIET_MS: u64 = 250;
@@ -59,6 +86,8 @@ enum Mode {
     On,
     /// On and off by turns, to compare the two in one run (the log says when).
     ByTurns,
+    /// On, by reading the card's memory with so many groups at once.
+    Memory(u32),
 }
 
 fn mode() -> Mode {
@@ -66,6 +95,9 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
         Ok("1") => Mode::On,
         Ok("turns") => Mode::ByTurns,
+        Ok(v) if v.starts_with("memory") => {
+            Mode::Memory(v.strip_prefix("memory:").and_then(|n| n.trim().parse().ok()).unwrap_or(2).clamp(1, 64))
+        }
         _ => Mode::Off,
     })
 }
@@ -121,7 +153,11 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
 }
 
 fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> windows::core::Result<()> {
-    let code = super::compile(COUNT, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+    let (source, groups) = match mode() {
+        Mode::Memory(groups) => (READ, groups),
+        _ => (COUNT, 1),
+    };
+    let code = super::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
     // SAFETY: plain object creation; the code lives through the calls, the
     // root signature is inside it. Two closed lists, sent in turn, whose
     // objects live until what was sent last has run.
@@ -140,29 +176,33 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
             ..Default::default()
         })?;
-        let mut sum: Option<ID3D12Resource> = None;
-        device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
-            D3D12_HEAP_FLAG_NONE,
-            &D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: 256,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..Default::default()
-            },
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut sum,
-        )?;
-        let sum = sum.ok_or_else(windows::core::Error::empty)?;
+        let buffer = |bytes: u64| -> windows::core::Result<ID3D12Resource> {
+            let mut made: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )?;
+            made.ok_or_else(windows::core::Error::empty)
+        };
+        let sum = buffer(256)?;
+        let far = if source == READ { Some(buffer(FAR)?) } else { None };
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         let mut lists = Vec::new();
         for _ in 0..2 {
@@ -170,7 +210,10 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
             list.SetComputeRootSignature(&root);
             list.SetComputeRootUnorderedAccessView(0, sum.GetGPUVirtualAddress());
-            list.Dispatch(1, 1, 1);
+            if let Some(far) = &far {
+                list.SetComputeRootUnorderedAccessView(1, far.GetGPUVirtualAddress());
+            }
+            list.Dispatch(groups, 1, 1);
             list.Close()?;
             lists.push(Some(list.cast::<ID3D12CommandList>()?));
         }
@@ -207,6 +250,23 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The card kept awake with nothing else to do (`VICTORY_CARD_AWAKE` as
+    /// in a run, `VICTORY_AWAKE_SECONDS`), for its clocks to be looked at
+    /// from outside.
+    #[test]
+    #[ignore = "it only keeps the card busy: run it by name with --ignored"]
+    fn kept_awake_for_a_while() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let seconds = std::env::var("VICTORY_AWAKE_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        let awake = start(&host.device, || true);
+        std::thread::sleep(Duration::from_secs(seconds));
+        // SAFETY: a plain query.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("the device is there");
+        drop(awake);
+    }
 
     /// Card memory the CPU maps holds what the CPU wrote, with the card kept
     /// awake meanwhile; the thread ends when it is let go.

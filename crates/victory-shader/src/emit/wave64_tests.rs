@@ -1708,3 +1708,41 @@ fn a_branch_mask_preserves_both_words_on_the_host() {
     }
     eprintln!("{:?}: wave{wave}; four thresholds, both words correct in all 64 lanes", host.adapter_name());
 }
+
+/// Two loops, one inside the other: the inner runs until its count is s0, the outer until its
+/// own is s1. Every thread stores how often the inner one ran in all.
+fn nested_loops() -> NativeProgram {
+    native(&[
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE86_0380, // s_mov_b32 s6, 0
+        0xBE8C_0380, // OUTER: s_mov_b32 s12, 0
+        0x8107_8107, // INNER: s_add_i32 s7, s7, 1
+        0x810C_810C, // s_add_i32 s12, s12, 1
+        0xBF07_000C, // s_cmp_lg_u32 s12, s0
+        0xBF85_FFFC, // s_cbranch_scc1 INNER
+        0x8106_8106, // s_add_i32 s6, s6, 1
+        0xBF07_0106, // s_cmp_lg_u32 s6, s1
+        0xBF85_FFF8, // s_cbranch_scc1 OUTER
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ])
+}
+
+/// A lane whose loop bounds are not there yet (zeros) leaves two endless loops, one inside the
+/// other, after 16,384 iterations in all, not after 4,096 times 4,096; one whose bounds are
+/// there runs them whole.
+#[test]
+fn loops_inside_loops_share_a_budget() {
+    let native = nested_loops();
+    assert!(super::may_nest(&native.code));
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered_on(&native, &p, &HashSet::new(), 64).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    for (inner, outer, want) in [(5, 3, 15), (100, 90, 9_000), (0, 0, 4 * 4_096), (0, 2, 2 * 4_096)] {
+        let Some(got) = dispatched(&shader, &[inner, outer, 0, 0]) else { return };
+        assert_eq!(got, want, "{inner} inside {outer}");
+    }
+}

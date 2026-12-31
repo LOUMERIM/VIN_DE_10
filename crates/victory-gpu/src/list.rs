@@ -207,6 +207,9 @@ pub(crate) fn tables_done(lists: &[This]) {
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            if let Some(host) = &list.host {
+                host.slots_gone();
+            }
         }
     }
 }
@@ -243,6 +246,7 @@ impl Detached {
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+        self.host.slots_gone();
     }
 }
 
@@ -1409,6 +1413,63 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// Whether the first copy into the title's texture `dst` brings what the card
+/// itself compressed: from a texture shaders write into a block-compressed
+/// one. So the title makes the atlas of what it prints on a character's skin
+/// and clothes (`CS_CompressBC3Mip0` and the like): the title's processor
+/// never writes that memory, where the last owner's bytes lie, and they are
+/// not to be shown where nothing is printed. A guard's forearms were small
+/// green and purple squares in runs nrm1, pca1 and due1 and right in nwr1,
+/// lok1 and fac2. `held`: the texture was sent to the card, or is about to
+/// be, before this copy. `VICTORY_CARD_COMPRESSED=0`: such a texture keeps
+/// what was sent, as before.
+#[cfg(windows)]
+fn card_compressed(
+    dst: This,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    src: CopyLocation,
+    held: bool,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const FOOTPRINT: u32 = 1;
+    // SAFETY: a live texture.
+    let d = unsafe { to.GetDesc() };
+    let compressed = matches!(d.Format.0, 70..=84 | 94..=99);
+    if src.kind == FOOTPRINT
+        || !compressed
+        || crate::resource::host_resource(src.resource).is_none_or(crate::texture::title_written)
+    {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COMPRESSED").is_none_or(|v| v != "0"));
+    static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let of = COUNTS[usize::from(held)].fetch_add(1, Ordering::Relaxed) + 1;
+    if of <= 32 {
+        // How much of its title memory holds something: 16 looks.
+        let looks = crate::texture::title_span(dst, 0).map(|(at, bytes)| {
+            let mut page = [0u8; 4096];
+            (0..16u64)
+                .filter(|i| {
+                    let there = (at + bytes / 16 * i) as *const u8;
+                    crate::host::read_there(there, &mut page) > 0 && page.iter().any(|&b| b != 0)
+                })
+                .count()
+        });
+        tracing::info!(
+            texture = format_args!("{dst:?} {}x{} f{} l{}", d.Width, d.Height, d.Format.0, d.MipLevels),
+            sent_before = held,
+            of,
+            looks_of_16_with_bytes_from_before = ?looks,
+            "the card's first compressed copy into a texture: what it does not cover is zeros (VICTORY_CARD_COMPRESSED=0: what was sent before)"
+        );
+    }
+    if on {
+        crate::texture::card_made(dst);
+    }
+    on
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1555,14 +1616,21 @@ extern "system" fn copy_texture_region(
         });
         if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
-                if let Some(host) = crate::host::host() {
-                    ensure_state(list, dst.resource, COPY_DEST);
-                    let _ = list.first_use(dst.resource as usize);
-                    crate::texture::zeros(list, host, to);
-                }
-            } else {
+            let held = list.used(dst.resource as usize) || crate::texture::is_staged(dst.resource);
+            // But not where the card makes the contents itself
+            // ([`card_compressed`]): the pass over the textures picked by
+            // index had looked at such a texture first in some runs, and
+            // sent what its memory held from before.
+            let made = over == 2 && card_compressed(dst.resource, to, src, held);
+            if over != 2 || held {
                 crate::texture::upload(list, dst.resource, to);
+            }
+            if (made || over == 2 && !held)
+                && let Some(host) = crate::host::host()
+            {
+                ensure_state(list, dst.resource, COPY_DEST);
+                let _ = list.first_use(dst.resource as usize);
+                crate::texture::zeros(list, host, to);
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
@@ -1656,7 +1724,7 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let buffer = list.read_back_buffer(host, size, source_box.is_null()).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1832,6 +1900,8 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::host::seen::targets::cleared(list, record.resource);
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -2459,6 +2529,11 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    /// Where the value is, in the title's memory.
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not

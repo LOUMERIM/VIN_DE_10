@@ -645,6 +645,36 @@ fn walk() {
     }
 }
 
+/// The first address a descriptor of GCN 3 and 4 (the RX 580) names, and for
+/// an image the one of what its colour compression says of it: a buffer's four
+/// words have 0 in the top bits of the last, an image's are of a kind from 8 on.
+pub(crate) fn of_gcn(words: &[u32; 8]) -> Option<(bool, u64, Option<u64>)> {
+    let image = words[3] >> 28 >= 8;
+    let base = u64::from(words[0]) | u64::from(words[1] & if image { 0xff } else { 0xffff }) << 32;
+    if base == 0 {
+        return None;
+    }
+    let packed = image && words[6] >> 21 & 1 != 0;
+    Some((image, if image { base << 8 } else { base }, packed.then(|| u64::from(words[7]) << 8)))
+}
+
+/// Who holds the memory at `va`, or who held it and when it went.
+pub(crate) fn who(va: u64) -> String {
+    if !on() {
+        return String::new();
+    }
+    with(|b| {
+        let one = |e: &Entry| format!("{} {:#x}+{:#x} made at {:.3} s", e.what, e.start, e.size, e.made as f64 / 1e3);
+        match b.holders(va).first() {
+            Some(e) => format!("alive: {}", one(e)),
+            None => match b.gone_at(va, 1).first() {
+                Some((e, gone)) => format!("GONE at {:.3} s: {}", *gone as f64 / 1e3, one(e)),
+                None => "nobody the book knows".into(),
+            },
+        }
+    })
+}
+
 /// For the report of a lost device: who has and had the faulting address,
 /// and what names it.
 pub(crate) fn at_loss(va: u64) -> String {
@@ -743,6 +773,17 @@ mod tests {
 
     /// The two descriptors of the card that were read (a texture of 64x64 and
     /// one of 2048x2048, RX 7900 XTX) and a raw buffer's.
+    #[test]
+    fn descriptors_of_gcn() {
+        // A raw buffer at 0x9_6040_8000 (stride 0, 1024 bytes).
+        assert_eq!(of_gcn(&[0x6040_8000, 0x9, 1024, 0x0002_4fac, 0, 0, 0, 0]), Some((false, 0x9_6040_8000, None)));
+        // A 2D image (kind 9), then the same with its colours packed.
+        assert_eq!(of_gcn(&[0x0960_4080, 0x1230_0000, 0, 0x9000_0000, 0, 0, 0, 0]), Some((true, 0x9_6040_8000, None)));
+        let packed = [0x0960_4080, 0x1230_0000, 0, 0x9000_0000, 0, 0, 1 << 21, 0x0970_0000];
+        assert_eq!(of_gcn(&packed), Some((true, 0x9_6040_8000, Some(0x9_7000_0000))));
+        assert_eq!(of_gcn(&[0; 8]), None);
+    }
+
     #[test]
     fn descriptors_are_read_as_the_card_has_them() {
         let mut d = [0u8; 32];

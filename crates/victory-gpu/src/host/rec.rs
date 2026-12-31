@@ -79,6 +79,8 @@ impl Rec {
             }
             // SAFETY: the caller's.
             unsafe { self.list.ResourceBarrier(barriers) };
+            #[cfg(feature = "diagnostics")]
+            crate::host::layer::look();
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,6 +89,8 @@ impl Rec {
         if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
             // SAFETY: as in `flush`.
             unsafe { self.list.ResourceBarrier(&held.0) };
+            #[cfg(feature = "diagnostics")]
+            crate::host::layer::look();
             held.0.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
@@ -113,6 +117,8 @@ impl Rec {
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
         unsafe { self.list.ResourceBarrier(&held.0) };
+        #[cfg(feature = "diagnostics")]
+        crate::host::layer::look();
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
     }

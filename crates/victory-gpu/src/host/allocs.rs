@@ -144,7 +144,7 @@ impl Drop for Share {
             return;
         };
         // SAFETY: every list recorded into it has run and let go of it.
-        if unsafe { mine.of.Reset() }.is_ok() {
+        if unsafe { super::life::reset(&mine.of) }.is_ok() {
             mine.lists.store(0, Relaxed);
             mine.at.store(now, Relaxed);
             KEPT.lock().unwrap_or_else(|e| e.into_inner()).push(mine);

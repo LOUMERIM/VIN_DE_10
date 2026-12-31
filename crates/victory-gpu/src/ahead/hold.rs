@@ -85,6 +85,106 @@ static WHO: Mutex<std::collections::BTreeMap<(usize, bool), (u64, u64, u64)>> = 
 #[cfg(feature = "diagnostics")]
 static CLOSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Diagnostics: what the title touches of pages closed, and what the landing
+/// then makes of them (`VICTORY_HOLD_SAY=<lines>`, 0; with
+/// `VICTORY_TELL_HOLD=1`). With `VICTORY_HOLD_LOOK=1` it does not stand: the
+/// page is opened, and what goes wrong for want of standing still does.
+#[cfg(feature = "diagnostics")]
+mod say {
+    use super::*;
+
+    /// What the submissions told early last may write.
+    static RANGES: Mutex<Vec<(usize, usize, u64)>> = Mutex::new(Vec::new());
+    static TOUCHES: Mutex<Vec<Touch>> = Mutex::new(Vec::new());
+
+    /// A page as the title found it.
+    pub(super) struct Touch {
+        at: usize,
+        write: bool,
+        code: usize,
+        flight: u64,
+        frame: u64,
+        ms: f64,
+        range: Option<(usize, usize, u64)>,
+        page: Option<Box<[u32; PAGE / 4]>>,
+    }
+
+    fn lines() -> u64 {
+        static LINES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *LINES.get_or_init(|| std::env::var("VICTORY_HOLD_SAY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    }
+
+    pub(super) fn looks() -> bool {
+        crate::asked!("VICTORY_HOLD_LOOK")
+    }
+
+    pub(super) fn ranges(ranges: &[(usize, usize, u64)]) {
+        if lines() > 0 {
+            *held(&RANGES) = ranges.to_vec();
+        }
+    }
+
+    /// The page of title memory at `at`, through a view that is never closed.
+    fn page(at: usize) -> Option<Box<[u32; PAGE / 4]>> {
+        let _reading = crate::watch::title_memory_reading_now()?;
+        let from = crate::inplace::beside(at & !(PAGE - 1), PAGE)?;
+        let mut page = Box::new([0; PAGE / 4]);
+        // SAFETY: committed title memory in our own view of its section,
+        // which stays while the lock is held.
+        page.iter_mut().enumerate().for_each(|(i, d)| *d = unsafe { (from as *const u32).add(i).read_volatile() });
+        Some(page)
+    }
+
+    /// The title is at `at`, by the code at `code`.
+    pub(super) fn note(at: usize, write: bool, code: usize, flight: u64) {
+        if lines() == 0 {
+            return;
+        }
+        let range = held(&RANGES).iter().filter(|r| (r.0..r.1).contains(&at)).map(|r| (r.0, r.1 - r.0, r.2)).min_by_key(|r| r.1);
+        let ms = held(&CLOSED_AT).map_or(0.0, |since| since.elapsed().as_secs_f64() * 1e3);
+        let touch = Touch { at, write, code, flight, frame: crate::queue::presented(), ms, range, page: page(at) };
+        held(&TOUCHES).push(touch);
+    }
+
+    /// Submissions up to `flight` have landed.
+    pub(super) fn landed(flight: u64) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if lines() == 0 {
+            return;
+        }
+        let due: Vec<Touch> = held(&TOUCHES).extract_if(.., |t| t.flight <= flight).collect();
+        for t in due {
+            if SAID.fetch_add(1, Ordering::Relaxed) >= lines() {
+                return;
+            }
+            let place = crate::titlewrite::place(t.code).map_or("?".into(), |(file, at)| format!("{file:.10}+{at:#x}"));
+            let range = t.range.map_or("beside what the card writes".into(), |(from, len, n)| {
+                format!("{:#x} in {from:#x}+{len:#x} of {n}", t.at - from)
+            });
+            let own = t.at % PAGE / 4;
+            let changed: Option<Vec<String>> = t.page.as_ref().zip(page(t.at)).map(|(was, is)| {
+                let mut out: Vec<(usize, u32, u32)> =
+                    was.iter().zip(is.iter()).enumerate().filter(|(_, (w, i))| w != i).map(|(n, (w, i))| (n, *w, *i)).collect();
+                out.sort_by_key(|o| o.0.abs_diff(own));
+                let n = out.len();
+                let near = out.iter().take(6).map(|(n, w, i)| format!("{:x}:{w:x}>{i:x}", n * 4));
+                std::iter::once(format!("{n}")).chain(near).collect()
+            });
+            let own = t.page.as_ref().map_or("?".into(), |p| format!("{:x}", p[own]));
+            tracing::info!(
+                "hold-say f{} {place} {} {:#x}, {range}, {:.1} ms after, until {}: found {own}; dwords of the page others by the \
+                 landing: {}",
+                t.frame,
+                if t.write { "writes" } else { "reads" },
+                t.at,
+                t.ms,
+                t.flight,
+                changed.map_or("?".into(), |c| c.join(" "))
+            );
+        }
+    }
+}
+
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -169,6 +269,8 @@ pub(super) fn close(ranges: &[(usize, usize, u64)]) {
     if !crate::asked!("VICTORY_TELL_HOLD") {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    say::ranges(ranges);
     let runs = to_close(ranges, &PUT.read().unwrap_or_else(|e| e.into_inner()));
     if runs.is_empty() {
         return;
@@ -215,6 +317,9 @@ pub(crate) fn over(flight: u64) {
     });
     CLOSED_N.store(closed.len(), Ordering::Release);
     drop(closed);
+    // (While whoever stands there has not gone on.)
+    #[cfg(feature = "diagnostics")]
+    say::landed(flight);
     ENDED.notify_all();
     let mut put = PUT.write().unwrap_or_else(|e| e.into_inner());
     for (pages, used) in ended {
@@ -292,6 +397,15 @@ pub(crate) unsafe fn touched(at: usize, write: bool, context: *const CONTEXT) ->
         return true;
     }
     closed[i].used = true;
+    #[cfg(feature = "diagnostics")]
+    {
+        say::note(at, write, from, flight);
+        if say::looks() {
+            open(&closed[i]);
+            closed[i].open = true;
+            return true;
+        }
+    }
     let _standing = crate::timeline::span("the title waits for what the card writes there");
     let began = Instant::now();
     let there = |closed: &Vec<Run>| closed.iter().any(|r| r.flight <= flight && (r.from..r.to).contains(&at));

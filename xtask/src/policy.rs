@@ -34,6 +34,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 
+/// Folders with somebody else's sources, as published, and the kinds of file
+/// taken from there beside the ones above. All other checks hold for them too.
+const THIRD_PARTY: &[(&str, &[&str], &str)] = &[(
+    "third-party/libdeflate-1.27/",
+    &["c", "h", "COPYING"],
+    "libdeflate's decompression (Eric Biggers, MIT), built by victory-deflate; every file is the published one",
+)];
+
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -151,7 +159,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let allowed = ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
-            .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
+            .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e))
+        || THIRD_PARTY.iter().any(|(folder, kinds, _)| {
+            path.starts_with(folder) && kinds.contains(&ext.as_deref().unwrap_or(name))
+        });
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
@@ -236,6 +247,17 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn takes_other_peoples_sources_from_their_folder_only() {
+        let folder = super::THIRD_PARTY[0].0;
+        for name in ["lib/utils.c", "libdeflate.h", "COPYING"] {
+            assert!(check(&format!("{folder}{name}"), b"int x;\n").is_empty(), "{name}");
+            assert!(!check(&format!("crates/x/{name}"), b"int x;\n").is_empty(), "{name}");
+        }
+        assert!(!check(&format!("{folder}lib/tables.bin"), b"int x;\n").is_empty());
+        assert!(!check(&format!("{folder}lib/utils.c"), b"MZ\x90\0").is_empty());
     }
 
     #[test]

@@ -495,6 +495,8 @@ fn twin_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
+    #[cfg(feature = "diagnostics")]
+    let _born = crate::born::of("a twin of a texture", 0);
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
@@ -560,6 +562,8 @@ fn twin_texture(
         } else {
             39
         };
+        #[cfg(feature = "diagnostics")]
+        let _born = crate::born::of("a second twin of a texture", 0);
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: as for the first twin.
         let made = unsafe {
@@ -1196,9 +1200,25 @@ pub(crate) struct HostTexture {
 }
 
 /// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// hash of the title memory it was read from. And, by bit, the levels any
+/// fill of it brought (the last one may have begun further down).
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+#[derive(Default)]
+pub(crate) struct Holds {
+    last: std::sync::Mutex<Option<(u32, crate::texture::Digest)>>,
+    /// How that memory begins ([`crate::texture::beginning`]).
+    pub(crate) began: std::sync::Mutex<Option<(u32, crate::texture::Digest)>>,
+    pub(crate) ever: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for Holds {
+    type Target = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.last
+    }
+}
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1735,6 +1755,113 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// For `crate::census`: of each host copy, whether the title fills it, whether
+/// a descriptor slot or a list holds it, its bytes on the card, the
+/// milliseconds since it was last asked for and what tells its shape.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn host_copies(mut each: impl FnMut(bool, bool, u64, u64, &dyn Fn() -> String)) {
+    let now = crate::host::moment() & 0xffff_ffff;
+    for &at in textures().iter() {
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock held here (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else { continue };
+        let used = r.host.used.load(std::sync::atomic::Ordering::Relaxed) & 0xffff_ffff;
+        let held = std::sync::Arc::strong_count(host) > 1 || crate::host::references(&host.texture) > 1;
+        each(fills(&r.desc), held, host.card_bytes(), now.saturating_sub(used) * 100, &|| {
+            // SAFETY: a live texture.
+            let d = unsafe { host.texture.GetDesc() };
+            format!(
+                "{}x{}x{} l{} f{} s{} fl{:x}",
+                d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.SampleDesc.Count, d.Flags.0
+            )
+        });
+    }
+}
+
+/// A placed texture the title fills that has a host copy, as
+/// `crate::texture::audit` looks at it.
+#[cfg(windows)]
+pub(crate) struct Filled {
+    pub(crate) this: usize,
+    /// The title memory its host copy is filled from, from the level it was
+    /// filled from last (or begins at) on.
+    pub(crate) memory: usize,
+    pub(crate) bytes: usize,
+    /// Width, height, layers, levels, format.
+    pub(crate) shape: [u32; 5],
+    /// [`HostTexture::base`], `holds` and `serial`.
+    pub(crate) base: u32,
+    pub(crate) held: Option<(u32, crate::texture::Digest)>,
+    /// [`Holds::ever`].
+    pub(crate) ever: u32,
+    pub(crate) serial: u64,
+    /// By level: from which one on the texture is read for a view that
+    /// begins there ([`read_from`]).
+    pub(crate) reads: Vec<u32>,
+}
+
+/// The placed textures the title fills that have a host copy, of at most
+/// `entries` of the table from `from` on, until they hold `bytes`; and where
+/// to go on (0: the table is over). `None` while another thread holds it.
+#[cfg(windows)]
+pub(crate) fn filled(from: usize, entries: usize, bytes: usize) -> Option<(Vec<Filled>, usize)> {
+    let all = textures_now()?;
+    let (mut out, mut sum) = (Vec::new(), 0);
+    let mut rest = all.range(from..);
+    for &at in rest.by_ref().take(entries) {
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock held here (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !r.host.placed.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        // (Being made or let go: the next round has it.)
+        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Some((host, _)) = made.as_ref() else { continue };
+        let Some(t) = texture_layout(&r.desc).filter(|t| t.planes.len() == 1) else { continue };
+        let layout = &t.planes[0].layout;
+        if layout.desc.swizzle.xor() || host.tiled.is_some() {
+            continue;
+        }
+        let held = *host.holds.lock().unwrap_or_else(|e| e.into_inner());
+        let len = layout.bytes_from(held.map_or(read_from(layout, host.base), |held| held.0)) as usize;
+        out.push(Filled {
+            this: at,
+            memory: r.data() as usize,
+            bytes: len,
+            shape: [
+                r.desc.width as u32,
+                r.desc.height,
+                u32::from(r.desc.depth_or_array_size),
+                u32::from(r.desc.mip_levels),
+                r.desc.format,
+            ],
+            base: host.base,
+            held,
+            ever: host.holds.ever.load(std::sync::atomic::Ordering::Relaxed),
+            serial: host.serial,
+            reads: (0..layout.mips.len() as u32).map(|level| read_from(layout, level)).collect(),
+        });
+        sum += len;
+        if sum >= bytes {
+            break;
+        }
+    }
+    Some((out, rest.next().copied().unwrap_or(0)))
+}
+
+/// The width, height and format of the texture the card renders to or writes
+/// that begins at title address `at`, if there is one.
+#[cfg(windows)]
+pub(crate) fn target_at(at: u64) -> Option<[u32; 3]> {
+    // Under the table's lock: a texture leaves it before it is freed.
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let o = resource(*targets.get(&at)? as This);
+    Some([o.desc.width as u32, o.desc.height, o.desc.format])
 }
 
 /// [`textures`], or None while another thread holds the table.
@@ -2938,8 +3065,13 @@ const SIMULTANEOUS: u32 = 0x20;
 /// read in any state it decays to. If the pass stops hanging with it, the
 /// read of a compressed target is the cause. Costs the bandwidth DCC saves.
 /// Not depth targets nor multisampled ones, which Direct3D refuses it for.
+///
+/// On 2026-12-25 the same card, left drawing wrong pixels in every program
+/// by a run of the title (S43 in SUSPEITAS.md), drew 19.4 million of them in
+/// the picture check with compressed targets and none with these. The
+/// pictures of `crate::host::steady` follow the switch too.
 #[cfg(windows)]
-fn targets_simultaneous() -> bool {
+pub(crate) fn targets_simultaneous() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_TARGETS_SIMULTANEOUS").is_ok_and(|v| v.trim() == "1"))
 }
@@ -3052,6 +3184,8 @@ fn host_texture_as(
         return Some(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
+    #[cfg(feature = "diagnostics")]
+    let _born = crate::born::of("a texture of its own", 0);
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
@@ -3109,6 +3243,11 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // (Not one the card draws or writes: its first reader comes with what
+        // fills it, and must not find the neutral texture.)
+        if fills(desc) {
+            crate::pool::made_alone(t);
+        }
     }
     texture
 }
@@ -3552,8 +3691,9 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// frame listing and [`crate::descriptor`]'s look at the texture before,
+/// which must not count as a use).
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
@@ -3568,6 +3708,13 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How the memory begins that the title texture's host copy was filled from
+/// ([`crate::texture::beginning`]).
+#[cfg(windows)]
+pub(crate) fn texture_began(resource: This) -> Option<(u32, crate::texture::Digest)> {
+    *made_copy(resource)?.holds.began.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -4236,6 +4383,8 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: a reserved texture description and its output pointer are live.
+        #[cfg(feature = "diagnostics")]
+        let _born = crate::born::of("a reserved texture", 0);
         let made = unsafe {
             host.device.CreateReservedResource(
                 &gpu_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture,

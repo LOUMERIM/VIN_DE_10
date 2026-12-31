@@ -14,6 +14,8 @@ MSVC portátil, sem admin (D-008). Em todo shell do Claude que chama o cargo, ro
 
 ## Comece toda sessão por aqui
 0. Vindo de outro agente ou sessão: ler `docs/gtavilow/HANDOFF.md` (onde parou, ciclo de trabalho, frentes abertas).
+0b. Ler `docs/gtavilow/LICOES.md` antes de montar qualquer rodada ou teste: os erros já cometidos e a lista do que conferir
+   (pedido do usuário, 2026-12-25). Erro novo entra lá no mesmo dia.
 1. Ler `docs/gtavilow/STATE.md`: fase atual, próximo passo e bloqueios.
 2. Consultar `docs/gtavilow/PHASES.md` (critérios de saída) e `DECISIONS.md` antes de
    mudar de rumo. Não reabrir decisão registrada sem motivo novo.

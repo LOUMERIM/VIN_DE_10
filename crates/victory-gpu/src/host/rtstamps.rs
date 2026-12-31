@@ -142,6 +142,8 @@ pub(crate) fn segments() -> bool {
 
 /// What [`before`] gives in segment mode: no pair of its own.
 const IN_SEGMENT: usize = usize::MAX;
+/// The pair of a work that is only marked ([`super::marks`]), not timed.
+const MARKED: usize = usize::MAX - 1;
 
 /// An open segment of a list: its pair (the start stamp written), and the
 /// work recorded in it so far (pipeline, kind).
@@ -305,10 +307,11 @@ pub(crate) const PRELUDE_PARTS: [&str; 8] = [
 /// (2026-12-15: 60 a frame in a timing run, ~10 ms, against 61.7 list
 /// starts that held ~24 ms of the card's time).
 pub(crate) fn prelude_start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
+    super::marks::passed(list, "a part of a prelude, begun");
     if !preludes_timed() {
         return None;
     }
-    compare_start(list)
+    part_start(list)
 }
 
 /// `VICTORY_PRELUDE_STAMPS=1` (segment mode): the preludes timed by part.
@@ -324,6 +327,11 @@ pub(crate) fn preludes_timed() -> bool {
 /// Segment mode: a stamp ahead of the compare's passes (or of a part of a
 /// prelude, [`prelude_start`]); its pair, for [`prelude_end`].
 pub(crate) fn compare_start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
+    super::marks::passed(list, "a compare or what goes up, begun");
+    part_start(list)
+}
+
+fn part_start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
     if !segments() {
         return None;
     }
@@ -336,6 +344,9 @@ pub(crate) fn compare_start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
 
 /// The end of a part of a prelude, `items` barriers or copies in it.
 pub(crate) fn prelude_end(list: &ID3D12GraphicsCommandList, pair: Option<usize>, part: usize, items: u32) {
+    // (The whole prelude, the compare after the lists and what goes up ahead
+    // of them each end their list.)
+    super::marks::waits(list, PRELUDE_PARTS[part], matches!(part, 0 | 5 | 7));
     let (Some(pair), Some(ring)) = (pair, RING.get().and_then(Option::as_ref)) else {
         return;
     };
@@ -395,6 +406,7 @@ pub(crate) fn gap_after_barrier(list: &ID3D12GraphicsCommandList) {
 /// A host list was reset to be recorded: a prologue's start stamp, closed by
 /// its first segment ([open_segment]).
 pub(crate) fn list_opened(list: &ID3D12GraphicsCommandList) {
+    super::marks::opened(list);
     if !segments() {
         return;
     }
@@ -425,6 +437,7 @@ pub(crate) fn barriers_recorded(list: &ID3D12GraphicsCommandList, n: usize) {
 /// At the close of `list`: its open gap, if any, is left unread (what follows
 /// is the next list's, counted outside both).
 pub(crate) fn drop_gap(list: &ID3D12GraphicsCommandList) {
+    super::marks::waits(list, "its end", true);
     if let Some(gaps) = GAPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         gaps.remove(&(list.as_raw() as usize));
     }
@@ -469,6 +482,7 @@ fn open_segment(list: &ID3D12GraphicsCommandList, ring: &Ring) {
 /// Where the card waits anyway (a barrier group of the title's, the close of
 /// a list): the open segment of `list`, if any, ends here.
 pub(crate) fn boundary(list: &ID3D12GraphicsCommandList) {
+    super::marks::waits(list, "a wait", false);
     if !segments() {
         return;
     }
@@ -496,6 +510,29 @@ pub(crate) fn boundary(list: &ID3D12GraphicsCommandList) {
         frame: crate::frame::current(),
         compute,
     });
+}
+
+/// Segment mode: a held mesh run waits for its own work between its phases
+/// (the conversions of its records, its programs as compute, its draws):
+/// each is a segment of its own, told by what it draws to (the size of a
+/// target with depth alone; 0: with colour).
+pub(crate) fn mesh_phase(list: &ID3D12GraphicsCommandList, phase: usize, waited: bool, (w, h): (u32, u32), calls: usize) {
+    const PHASES: [&str; 3] = ["records", "programs", "draws"];
+    if super::marks::level() > 0 {
+        let what = format!("held mesh {} [{w}x{h}], {calls} calls, begun", PHASES[phase]);
+        if waited { super::marks::waits(list, &what, false) } else { super::marks::passed(list, &what) }
+    }
+    if !segments() {
+        return;
+    }
+    if waited {
+        boundary(list);
+    }
+    let pair = before(list);
+    let id = 16 + phase + 4 * (w as usize + ((h as usize) << 16));
+    for _ in 0..calls {
+        after(list, pair, Kind::MeshRun, id, &format!("held mesh {} [{w}x{h}]", PHASES[phase]));
+    }
 }
 
 /// Reads the segments of frames that have run.
@@ -633,10 +670,10 @@ fn read_segments(ring: &Ring, sums: &mut SegSums, now: u64) {
 /// `VICTORY_RT_STAMPS=2`: also each mesh program's compute and draw inside a held run
 /// ([`Kind::MeshPart`]). Their stamps serialize the run (2026-12-08: the held runs went from
 /// 22 to 102 ms a frame), so the parts rank the programs and the run's own sum is no longer its
-/// time.
+/// time. (Also with `VICTORY_MARKS=2` and nothing timed: each is marked.)
 pub(crate) fn parts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "2"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "2") || (!on() && super::marks::level() > 1))
 }
 
 fn ring() -> Option<&'static Ring> {
@@ -683,6 +720,7 @@ impl Host {
 /// about to be recorded into `list` is work, in a segment as a draw is (until
 /// 15/12 it fell in the list's prologue or a gap, counted as ours).
 pub(crate) fn title_op(list: &ID3D12GraphicsCommandList) {
+    super::marks::passed(list, "a copy, clear or resolve of the title's, begun");
     if !segments() {
         return;
     }
@@ -692,7 +730,7 @@ pub(crate) fn title_op(list: &ID3D12GraphicsCommandList) {
 
 pub(crate) fn before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
     if !on() {
-        return None;
+        return (super::marks::level() > 0).then_some(MARKED);
     }
     let ring = ring()?;
     if segments() {
@@ -707,6 +745,10 @@ pub(crate) fn before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
 
 /// The second stamp of the dispatch just recorded, and its pair read back.
 pub(crate) fn after(list: &ID3D12GraphicsCommandList, pair: Option<usize>, kind: Kind, pso: usize, name: &str) {
+    super::marks::passed(list, name);
+    if pair == Some(MARKED) {
+        return;
+    }
     let (Some(pair), Some(ring)) = (pair, RING.get().and_then(Option::as_ref)) else {
         return;
     };

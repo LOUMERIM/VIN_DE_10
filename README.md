@@ -53,7 +53,7 @@ queda do jogo:
 
 | Trecho | fps |
 |---|---|
-| Andando na primeira região | ~18–19, com paradas curtas de 1–2 s |
+| Andando na primeira região | ~17–19, com paradas curtas de 1–2 s |
 | Troca de região | ~1 minuto a 2–13 |
 | Andando depois dela (~1 600 desenhos por quadro) | ~15–16 |
 
@@ -79,10 +79,11 @@ O caminho até aqui:
 | 22/12 | as threads que ajudam a de envio com a mesma prioridade dela; as cópias percorridas uma vez, não três; só as texturas escritas conferidas de novo | −0,8, −0,4 e −1,1 ms por quadro |
 | 22/12 | **v0.3.0**: tudo isso no perfil low, e o exe com LTO e AVX2 | ~20 fps |
 
-- **A placa é o muro.** Ela tem ~47 ms de trabalho por quadro e fica só ~3 ms por quadro parada.
+- **A CPU é o limite, e a placa vem logo atrás.** Mesmo com o mundo desenhado a 422x237 o quadro leva os mesmos ~50 ms: dos 12
+  processadores lógicos, 9,7 estão ocupados. A placa tem ~47 ms de trabalho por quadro.
 - **A maior parte da placa é do jogo:** o fallback de mesh por compute e uns 20 programas pesados. O nosso trabalho na
   placa soma ~4,8 ms por quadro.
-- **Para 30 fps** o trabalho da placa tem de cair ~30 %.
+- **Para 30 fps** o trabalho das duas tem de cair ~30 %.
 - **Memória:** o jogo reserva ~18,4 GB num PC de 16 GB. Use um pagefile grande no SSD.
 - **Jogue com o jogo sozinho na tela.** Com outra janela por cima, o Windows compõe a tela, e cada quadro perde ~14 ms
   (−9 % de fps).
@@ -177,7 +178,7 @@ VIN_DE_10 is a fork of VIctory, the compatibility layer that runs the Xbox Serie
 - **Target:** an RX 580 8 GB (Polaris, no mesh shaders), a Ryzen 5 4500 and 16 GB of RAM on Windows 10.
 - **Goals:** 20 fps in the open world on the low profile, then 30.
 - **Today (v0.3.0):** ~20 fps on the low profile, standing in the first playable scene (0.4 render scale; ~14.2 in v0.2.0).
-  Walking around it drops to ~18–19, to 2–13 for about a minute when the region changes, and ~15–16 after that; 40 minutes
+  Walking around it drops to ~17–19, to 2–13 for about a minute when the region changes, and ~15–16 after that; 40 minutes
   of it ran without a crash. The GPU is the wall. The exe needs a CPU with AVX2.
 - **Releases:** a zip with `victory.exe` and the scripts. Add the Agility SDK 1.618.5 (`D3D12Core.dll` and
   `d3d12SDKLayers.dll` from the `Microsoft.Direct3D.D3D12` 1.618.5 NuGet package) under `.local\agility\1.618.5\`, then run

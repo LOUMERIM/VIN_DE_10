@@ -202,6 +202,8 @@ const PAGE: usize = 64 << 10;
 
 /// What the card wrote goes, or went, into title memory at `[at, at + len)`.
 pub(crate) fn landed(at: usize, len: usize) {
+    // (Said before the write too: `crate::watch::writing`.)
+    crate::watch::records::ours(at, len);
     if !wanted() || len == 0 {
         return;
     }

@@ -64,6 +64,10 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Whether it is the upscaling pass, and what it reads is wanted
+    /// (`crate::host::steady`).
+    #[cfg(windows)]
+    pub(crate) upscales: bool,
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
@@ -71,6 +75,12 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A mesh program run as compute (hosts without mesh shaders).
     mesh_fallback: OnceLock<Option<victory_shader::emit::MeshFallback>>,
+    /// What its programs read of each table ([`Shader::table_reads`]), and
+    /// whether that was asked for.
+    #[cfg(windows)]
+    table_reads: OnceLock<Option<Vec<(u8, u64)>>>,
+    #[cfg(windows)]
+    table_reads_asked: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -78,6 +88,11 @@ impl std::fmt::Debug for Shader {
         write!(f, "{} {}", self.stage, self.hash)
     }
 }
+
+/// [`Shader::table_reads`], since the start: shaders followed, shaders that
+/// cannot be; tables of the former, and those read at a computed place.
+#[cfg(windows)]
+pub(crate) static TABLE_READS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
@@ -122,10 +137,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
+                upscales: stage == "compute" && crate::host::steady::rate().is_some() && crate::host::steady::upscales(bytes),
+                #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 mesh_fallback: OnceLock::new(),
+                #[cfg(windows)]
+                table_reads: OnceLock::new(),
+                #[cfg(windows)]
+                table_reads_asked: Default::default(),
             })
         })
         .clone()
@@ -227,6 +248,40 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+
+    /// The descriptors its programs read of each table
+    /// ([`victory_shader::resource::table_reads`]); `None` while that is not
+    /// known, or if it cannot be. Found by a thread of its own, some
+    /// milliseconds a program, once a draw first asks.
+    pub(crate) fn table_reads(self: &Arc<Self>) -> Option<&[(u8, u64)]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(reads) = self.table_reads.get() {
+            return reads.as_deref();
+        }
+        if self.table_reads_asked.load(Relaxed) || self.table_reads_asked.swap(true, Relaxed) {
+            return None;
+        }
+        static ASKED: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Shader>>>>> = OnceLock::new();
+        let asked = ASKED.get_or_init(|| {
+            let (tell, told) = std::sync::mpsc::channel::<Arc<Shader>>();
+            let run = move || {
+                for shader in told {
+                    let find = || victory_shader::resource::table_reads(&shader.programs()?);
+                    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(find)).ok().flatten();
+                    let open = found.as_ref().map_or(0, |f| f.iter().filter(|r| r.1 == u64::MAX).count());
+                    TABLE_READS[usize::from(found.is_none())].fetch_add(1, Relaxed);
+                    TABLE_READS[2].fetch_add(found.as_ref().map_or(0, Vec::len) as u64, Relaxed);
+                    TABLE_READS[3].fetch_add(open as u64, Relaxed);
+                    let _ = shader.table_reads.set(found);
+                }
+            };
+            std::thread::Builder::new().name("victory-tables".into()).spawn(run).ok().map(|_| Mutex::new(tell))
+        });
+        if let Some(asked) = asked {
+            let _ = asked.lock().unwrap_or_else(|e| e.into_inner()).send(self.clone());
+        }
+        None
     }
 
     /// The console programs of the container; `None` if they are not known.
@@ -545,8 +600,86 @@ fn has_name(container: &[u8], name: &str) -> bool {
     !name.is_empty() && container.windows(name.len()).enumerate().any(|(at, w)| w == name && begins(at))
 }
 
+/// `VICTORY_SKIP_TOUR=<second>[,<first>[,<frames>]]` (diagnostics): from that
+/// second of the run on, the draws of one pixel shader after another are left
+/// out for all but one of so many frames (4), those drawn most often first,
+/// or from the `first` of them on. With a picture of every frame
+/// (`VICTORY_POP_ALL`) one run shows what each of them draws. The shaders are
+/// those of the 64 frames before.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn toured(p: &Pipeline) -> Option<&str> {
+    #[derive(Default)]
+    struct Tour {
+        seen: HashMap<String, (u64, u64)>,
+        order: Vec<String>,
+        start: u64,
+    }
+    static FROM: OnceLock<Option<(f64, u64, u64)>> = OnceLock::new();
+    static TOUR: Mutex<Option<Tour>> = Mutex::new(None);
+    /// The shader left out now, and the frame that says so.
+    static NOW: Mutex<(u64, Option<String>)> = Mutex::new((0, None));
+    let (from, first, frames) = (*FROM.get_or_init(|| {
+        let asked = std::env::var("VICTORY_SKIP_TOUR").ok()?;
+        let mut parts = asked.split(',').map(str::trim);
+        let from = parts.next()?.parse().ok()?;
+        let mut more = || parts.next().and_then(|v| v.parse().ok());
+        Some((from, more().unwrap_or(0), more().unwrap_or(4).max(2)))
+    }))?;
+    let shader = p.shaders.iter().find(|shader| shader.stage == "pixel")?;
+    let (now, frame) = (crate::host::now_ms() as f64 / 1e3, crate::queue::presented());
+    if now + 10.0 < from {
+        return None;
+    }
+    let mut turn = NOW.lock().unwrap_or_else(|e| e.into_inner());
+    if turn.0 != frame {
+        let mut tour = TOUR.lock().unwrap_or_else(|e| e.into_inner());
+        let tour = tour.get_or_insert_default();
+        if tour.order.is_empty() && now >= from {
+            let mut of: Vec<(&String, &(u64, u64))> = tour.seen.iter().filter(|(_, s)| s.1 + 64 >= frame).collect();
+            of.sort_by_key(|(_, s)| std::cmp::Reverse(s.0));
+            tour.order = of.iter().map(|(hash, _)| (*hash).clone()).collect();
+            tour.start = frame + 2;
+            tracing::info!("skip-tour of {} pixel shaders from f{} on", tour.order.len(), tour.start);
+        }
+        let turn_of = |frame: u64| Some((frame.checked_sub(tour.start)?, first + frame.checked_sub(tour.start)? / frames));
+        let out = turn_of(frame)
+            .filter(|(n, _)| !tour.order.is_empty() && n % frames + 1 < frames)
+            .and_then(|(_, at)| tour.order.get(at as usize))
+            .cloned();
+        if out != turn.1
+            && let Some(hash) = &out
+        {
+            let n = first + (frame - tour.start) / frames;
+            let last = frame + frames - 2;
+            tracing::info!("skip-tour f{frame} to f{last}: {hash} ({n} of {}, {} draws seen)", tour.order.len(), tour.seen.get(hash).map_or(0, |s| s.0));
+        }
+        *turn = (frame, out);
+    }
+    if now < from {
+        let mut tour = TOUR.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = tour.get_or_insert_default().seen.entry(shader.hash.clone()).or_default();
+        *seen = (seen.0 + 1, frame);
+    }
+    (turn.1.as_deref() == Some(shader.hash.as_str())).then_some(shader.hash.as_str())
+}
+
+/// The pixel shader of `this`, or else its first one, by the number its hash
+/// is; and whether it is a compute one (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn named(this: This) -> Option<(u64, bool)> {
+    if this.is_null() {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    let shader = shaders.iter().find(|shader| shader.stage == "pixel").or_else(|| shaders.first())?;
+    Some((u64::from_str_radix(&shader.hash, 16).ok()?, shader.stage == "compute"))
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    if let Some(hash) = toured(p) {
+        return Some(hash);
+    }
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -642,11 +775,32 @@ pub(crate) fn note_why(why: String) {
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
+/// Dispatches of the ray-tracing structure builder left out since the last
+/// [`take_drops`]. A count of their own: ~2,400 a frame in the heavy scenes,
+/// each of which made a text and took the lock all recording threads share.
+#[cfg(all(windows, feature = "diagnostics"))]
+static BUILDER_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a dispatch of the ray-tracing structure builder left out, as it is
+/// off (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_builder_drop() {
+    crate::capture::op(0, || format!("DROPPED {BUILDER_OFF}"));
+    BUILDER_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+const BUILDER_OFF: &str = "a stage of the ray-tracing structure builder, which is off";
+
 /// The drops counted since the last call, most first (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
+    let builder = BUILDER_DROPS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if builder > 0 {
+        drops.push((BUILDER_OFF.to_owned(), builder));
+    }
     // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.
     drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -890,6 +1044,23 @@ pub(crate) fn library_removal_note() -> String {
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
+}
+
+/// The folder of [`use_pipeline_cache`], for what else is kept about the
+/// title's pipelines from run to run.
+#[cfg(windows)]
+pub(crate) fn cache_folder() -> Option<std::path::PathBuf> {
+    library::folder()
+}
+
+/// The mesh shader of `this`, a live pipeline, by the number its hash is.
+#[cfg(windows)]
+pub(crate) fn mesh_hash(this: This) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    let shader = pipeline(this).shaders.iter().find(|shader| shader.stage == "mesh")?;
+    u64::from_str_radix(&shader.hash, 16).ok()
 }
 
 /// Host pipelines made in the driver and loaded from the library since the

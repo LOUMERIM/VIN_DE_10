@@ -244,6 +244,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut all_runs = 0usize;
     for (shadow, ranges) in dirty {
         let short = |r: &(usize, usize)| short_of(shadow, r);
+        #[cfg(feature = "diagnostics")]
+        if who::on() {
+            who::sent(shadow.span(), ranges, short);
+        }
         let mut runs = Vec::new();
         let mut words = 0usize;
         for r @ &(a, b) in ranges {
@@ -332,10 +336,10 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
-        from: Option<&ID3D12Resource>,
+        from: Option<(&ID3D12Resource, u64)>,
     ) {
         // (With `crate::host::upq`: a copy of the memory in the card's.)
-        let source = from.unwrap_or(&self.memory.buffer);
+        let source = from.unwrap_or((&self.memory.buffer, 0));
         // SAFETY: the caller's.
         unsafe { record(host, list, dirty, &self.copies, source, looked) };
     }
@@ -378,10 +382,10 @@ impl Sends {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
-        from: Option<&ID3D12Resource>,
+        from: Option<(&ID3D12Resource, u64)>,
     ) {
         // SAFETY: the caller's.
-        unsafe { record(host, list, dirty, &self.copies, from.unwrap_or(&self.source), |_| false) };
+        unsafe { record(host, list, dirty, &self.copies, from.unwrap_or((&self.source, 0)), |_| false) };
     }
 
     /// The memory and the bytes of it used ([`Own::source`]).
@@ -390,7 +394,8 @@ impl Sends {
     }
 }
 
-/// The sends `copies` (one for each of `dirty`) out of `source`, into `list`
+/// The sends `copies` (one for each of `dirty`) out of `source`, whose memory
+/// begins `begins` bytes into it, into `list`
 /// ([`Own::record`]).
 ///
 /// # Safety
@@ -400,7 +405,7 @@ unsafe fn record(
     list: &ID3D12GraphicsCommandList,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
     copies: &[Copy],
-    source: &ID3D12Resource,
+    (source, begins): (&ID3D12Resource, u64),
     looked: impl Fn(&Shadow) -> bool,
 ) {
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -410,7 +415,7 @@ unsafe fn record(
     for ((shadow, _), copy) in dirty.iter().zip(copies) {
         for &(a, from, n) in &copy.runs {
             // SAFETY: the caller's; live buffers, ranges inside them.
-            unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+            unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, begins + from, n as u64) };
         }
         let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
         if copy.pairs.1 > 0 {
@@ -431,13 +436,15 @@ unsafe fn record(
     unsafe {
         if !first.is_empty() {
             list.ResourceBarrier(&first);
+            #[cfg(feature = "diagnostics")]
+            crate::host::layer::look();
         }
         if let Some(pass) = pass(host)
             && copies.iter().any(|c| c.pairs.1 > 0)
         {
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pass.pso);
-            list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress() + begins);
             for ((shadow, _), copy) in dirty.iter().zip(copies).filter(|(_, c)| c.pairs.1 > 0) {
                 list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                 const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -454,6 +461,8 @@ unsafe fn record(
         }
         if !last.is_empty() {
             list.ResourceBarrier(&last);
+            #[cfg(feature = "diagnostics")]
+            crate::host::layer::look();
         }
     }
 }

@@ -295,6 +295,8 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
             },
         };
         list.ResourceBarrier(&[alias, uav]);
+        #[cfg(feature = "diagnostics")]
+        crate::host::layer::look();
     }
 }
 
@@ -343,6 +345,8 @@ impl HostList {
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::layer::look();
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
@@ -390,6 +394,8 @@ impl HostList {
             wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            #[cfg(feature = "diagnostics")]
+            crate::host::layer::look();
             wait_for_all(host, &self.list);
         }
         Some(between)

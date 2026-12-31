@@ -2801,3 +2801,392 @@ nas rodadas medidas, usar 60.
 nenhuma entre 20:05 e 21:20 nem depois das 22:16, com exes diferentes dos dois lados; enquanto duram, o próprio compositor do
 Windows para 570–600 ms (`DwmFlush`). A linha do A/B agora traz, por fase, o tempo da thread de envio, das atualizações de
 cópias e da placa sem trabalho.
+
+## 2026-12-23, madrugada: a placa deixou de ser o limite, e o que segura as threads que traduzem listas
+
+Parado na cela, perfil low. A/B: ms por quadro com a chave ligada, de fases de 8 s dentro da mesma rodada.
+
+| Rodada | O que | Resultado |
+|---|---|---|
+| `out720-k` | saída 1280x720, escala 0,6 (os mesmos 768x432 por dentro) | 49,9 ms; `mov67-k`, o perfil como está: 50,7 |
+| `tiny-k` | saída 720p, escala 0,33 (422x237) | 51,4 ms, a placa ~5 ms por quadro sem trabalho |
+| `tear-k` | tearing e 3 buffers | 51,4 ms: não é o vsync |
+| `prof67-k` | perfil e linha do tempo | 9,7 dos 12 processadores lógicos em uso: título 4,5, tradução das listas 2,8 |
+| `ab68-k` (55 fases) | sem a passada nas vistas do heap em 3 de 4 quadros; sem a das texturas | medianas −3,44 (±0,25) e −0,35 (±0,25): o teto do que se ganha ali |
+| `ab69-k`, `ab70-k`, `ab70b-k` | `HEAP_PASS_WIDE`, `HELPERS_ABOVE=2`, `RECORDERS_PRIORITY`, `SUBMIT_FRAMES=2` | nada fora do erro |
+| `ab70-k`, `ab72-k`, `ab73-k` | `VICTORY_HEAP_ROUND=64` | −0,97 (±0,28), −3,22 (±0,65), **−0,99 (±0,21)** |
+| `born74-k` | objetos do host feitos por quadro (linha nova, builds de diagnóstico) | nas threads das listas: 3,0 buffers de 49 KB em 19–22 ms, 2,0 de leitura em 7–10 ms |
+| `ab75-k` (57 fases) | `VICTORY_KEEP_COPY_BUFFERS` | mediana **−1,58 (±0,21)**, média **−0,79 (±0,18)** |
+| `prof76-k` | o mesmo perfil, com as duas | as threads das listas dentro de chamadas do sistema: 194 → 47 amostras |
+| `ab76-k` (93 fases) | `VICTORY_SCRATCH_LEAST_MB=32` | mediana −0,29 (±0,17), média −0,07 (±0,16): fica desligada |
+| **`mov77-k`** (next77, LTO, `play.ps1` como fica) | 15,5 min, movimento desde os 300 s, cortada por mim | sem queda; **20,63 fps parado** (180–300 s; `mov67-k`: 19,74); medianas andando 19,0 (300–480 s) e 20,9 (480–720 s), contra 17,7 e ~18,6; na troca de região 3–13 fps e uma lista que não fechou (S30) |
+| `ab78-k` (33 fases) | os olhares da passada do heap começando com o quadro | mediana +0,13 (±0,47), média +0,12 (±0,38): nada, código retirado; acabou em queda aos 7 min (`+0xa1fa8e`, S31) |
+| `trail79-k` | 40 min parado com `VICTORY_TRAIL` (D-084) | sem queda |
+| `ab79-k` (73 fases) | `LIST_VIEWS_KEPT`, `MAPPED_AT_ONCE`, `MOVED_BEHIND` | medianas +0,59, −0,26, +0,20 (±0,33) |
+| `ab82-k` (69 fases) | `HEAP_OPEN`, `RECORDS_COME`, `MAPPED_AT_ONCE` | medianas **+4,42**, +0,03, −0,16 (±0,25); vistas nulas por quadro: de ~750 para 0,0 (D-085) |
+| `cap83-k`, `cap83b-k` | a mesma cena com e sem a D-085 | imagem inteira nas duas; paredes ~2 níveis de 255 diferentes (0,3 entre quadros da mesma rodada) |
+| `mov83-k` (LTO, D-085) | 15,5 min com movimento | sem queda; medianas andando 18,3 e 19,8 fps (parado: medida estragada por uma compilação) |
+| `ab84-k` (102 fases) | `NAMED_SLOTS`, `MOVED_BEHIND` | medianas **−0,44** e −0,18 (±0,16), médias −0,31 e −0,22 (±0,17); base 47,7 ms (21,0 fps), placa parada 1,6 ms por quadro |
+| `mov85-k` (LTO, D-085 e D-086) | 15,5 min com movimento | sem queda, nenhuma lista sem fechar; 20,5 fps parado; medianas andando 18,0 e 18,4 fps (ver `abmov85-k`) |
+| `seg85-k` | stamps por trecho (`VICTORY_RT_STAMPS=3`) | **39,4 ms** em trechos do título (`seg47-k`, 22/12 de manhã: 44,3); rodadas de mesh 7,0 ms em 126 (antes 9,75 em 255); `34fb51b8` 2,95 e `22f49712` 2,76, iguais. Até os ~48 ms do quadro faltam ~7 ms, que são quase todos trabalho nosso (comparações de cópias, barreiras do início das listas) |
+| `abmov85-k` (63 fases, com movimento) | `NAMED_SLOTS`, `MOVED_BEHIND` | medianas −0,27 e +0,04 (±0,7): andando também não custam |
+
+## 2026-12-23, manhã: os três defeitos de imagem que o usuário viu (S35 a S37)
+
+Todos os quadros gravados em 640x360 (`VICTORY_POP_ALL`), e contados os que diferem do anterior e do seguinte em 12 blocos de 16x16
+ou mais. Cela, 200–276 s, uma rodada de cada:
+
+| Rodada | O que muda | Quadros com piscada |
+|---|---|---|
+| `story85-k` | build de D-086 | 42 em 872 (4,8 %) |
+| `abslice85-k` / `abnamed85-k` | fatias próprias / slots lidos, ligados e desligados | 1,9 % / 2,9 % |
+| `flash67-k` | o exe da v0.3.0 | 2,3 % |
+| `ops86-k` | com a D-087 | 1,6 % |
+| `flmesh-k` | `MESH_RUN=0` | 2,7 % |
+| `flback-k` | `WC_NO_BACK=0` | 4,9 % |
+| `fltell-k` | sem o aviso adiantado (`TELL_AHEAD=0`, `TELL_FIRST=0`) | 4 em 752 (0,5 %), nenhum de polígono de lixo |
+| `fllb-k` | com a D-087 e a D-088 | 4 em 875 (0,5 %), um de polígono de lixo |
+| `fllb2-k` | a mesma, repetida (metade dos quadros gravada) | 1 em 431 (0,2 %), do rosto |
+
+Custo, em 40 min andando com fases de 8 s (`abflb-k`, 266 fases, build rápida): D-088 mediana −0,01 ms, média +0,19 (±0,32); D-087
+mediana +0,17 (±0,23), média −0,01. Sem queda; fps por quinto da rodada 19,4 / 16,4 / 15,8 / 16,5 / 16,9 (o primeiro é parado).
+
+Por quadro, na `fllb-k`, 6 a 8 pedaços da placa chegam tarde à memória de quadro, e 0,5 a 1,5 caem em blocos que o título já gravou.
+
+## 2026-12-23, tarde: o buraco no rosto, e o aviso adiantado como causa do que sobrou
+
+Cela, 200–278 s, todos os quadros gravados. "Buraco": falta a pele do rosto por um quadro. "Polígono": forma com textura ou cor de outro
+objeto por um quadro. Os números somam as rodadas de cada linha.
+
+| Rodadas | O que muda | Quadros | Buracos | Polígonos |
+|---|---|---|---|---|
+| base (D-087 e D-088) | nada | ~12.850 | 28 | 7 |
+| `lk1` a `lk7` | `LEFT_KEPT=1` | 5.595 | 1 | 6 |
+| `gp1-4`, `lw1`, `uc1-2`, `ex1-4`, `wh1` | `GUARD_PARTS=1` | ~8.900 | 5 a 7 | não contados |
+| `rc1-3`, `la1-3`, `sm1` | **`COPY_RECORDS=1`** | ~4.970 | **nenhum certo** | 8 a 9 |
+| `ta1`, `fltell` | sem o aviso adiantado (`TELL_AHEAD=0`) | ~1.100 | 0 | 0 |
+| `mk2`, `mk3` (196–345 s) | `COPY_RECORDS=1`, `LATE_MARKS=1` | 2.610 | 0 | 2 |
+| `lv1` (196–292 s) | as duas e `RECORDS_LIVE=4` | 900 | 0 | 0 |
+
+**O aviso esticado de propósito** (`VICTORY_LAND_SLOW=40`: o quadro avisado antes pousa 40 ms depois do que poderia). `sla1-k`, 585 quadros
+de 196 a 292 s: 2 polígonos (um preto na frente da porta, um verde) e 3 quadros com as lâmpadas do teto apagadas. É cerca de 1 defeito a cada
+120 quadros, contra 1 a cada ~900 sem esticar: o que sobra vem do tempo entre o aviso e o fim real do quadro.
+
+**O que falha é o material.** Vistos de perto, os quadros com defeito trazem objetos com os dados de outro: o vidro das lâmpadas fica escuro, a
+placa de luz da parede fica amarela, a porta muda de cor. Contados pelo programa que olha esses dois lugares em todos os quadros (cela, 207 a
+292 s, `VICTORY_LAND_SLOW=40`, todas com `COPY_RECORDS` e `LATE_MARKS`):
+
+| Rodadas | O que muda | Quadros | Com o defeito | Polígonos |
+|---|---|---|---|---|
+| `sla1`, `sla2` | nada | 1.085 | 20 | 3 |
+| `slb1` | `SLOTS_LATER`, só as escritas por chamada | 419 | 3 | 0 |
+| `slc1` | `SLOTS_LATER`, também os registros crus | 650 | 11 | 0 |
+| `hold1` | `TELL_HOLD` | 664 | 3 | 0 |
+| `hold2` | `TELL_HOLD` e `SLOTS_LATER` | 557 | 0 | 0 |
+| `mk1`, `mk2` | sem `LAND_SLOW` | 1.520 | 0 | não contados |
+
+Adiar os slots não cura o material (17 por mil, como sem isso). Segurar o jogo cura quase tudo, mas custa 10 a 13 ms.
+
+## 2026-12-24, madrugada: o que as malhas pedem à placa (cela, `grp2-k` e `drw1-k`, para os 30 fps)
+
+- **Chamadas de malha que não desenham nada:** 2.104 de 5.846 por quadro (36 %; 45 % das indiretas) recebem 0 grupos da triagem do
+  jogo, e pagam o preparo inteiro na CPU e na placa. 243 rodadas por quadro, mediana de 11 chamadas; o alvo com mais chamadas tem
+  2.827, 1.205 delas vazias, em 80 rodadas: pelo número de rodadas é o mapa de sombra do sol (1280x5120, quatro cascatas).
+- **Dá para prever?** Quem não desenhou nada nos últimos 8 quadros: 733 chamadas por quadro, com 8,4 erradas (1 %); nos últimos 4: 815,
+  com 17,8 erradas. Pular as previstas atrasaria um quadro o que aparece: é troca de imagem, só com o aval do usuário, e só faria
+  sentido nas sombras.
+- **Triângulos:** 7,04 milhões mandados por quadro nas malhas, 2,90 milhões sobram depois do corte. Cada grupo manda sempre 128, com os
+  que não usa zerados. Juntar só os usados é possível onde a ordem não importa (alvos só de profundidade); falta saber o peso disso.
+- **Quanto custam as fases das rodadas de malha** (`seg140-k`, cela, next140, `VICTORY_RT_STAMPS=3`, 1.955 relatórios a partir das 05:45
+  UTC, `segph.py`). A lista de trechos soma 39,3 ms em 814 trechos, com o custo das próprias marcas:
+
+| Trechos | ms por quadro | Quantos |
+|---|---|---|
+| os programas de malha traduzidos, sozinhos | **6,61** | 135 |
+| — alvos de cor | 3,38 | 64 |
+| — mapa do sol (1280x5120) | 2,39 | 50 |
+| — 768x768 | 0,49 | 6 |
+| — 768x432 | 0,23 | 12 |
+| — 256x256 | 0,11 | 2 |
+| só os desenhos deles | 1,19 | 21 |
+| misturados (registros e desenhos) | 6,18 | — |
+| tudo o que não é rodada de malha | 21,59 | — |
+
+  São ~1,13 µs por chamada ou ~0,11 µs por grupo (59.800 grupos por quadro em `grp2-k`; os 23.008 anotados antes eram só os das
+  chamadas indiretas). Falta saber qual dos dois manda: se for por chamada, as 36 % vazias custam até ~2 ms.
+  Juntar os preparos numa passada só já tinha sido medido como inútil (0,09 µs cada, 20/12).
+
+## 2026-12-24, manhã: juntar as chamadas de malha numa execução só não serve na RX 580
+
+`mesh_indirect::price` (sem o jogo, 2.048 chamadas por lista, medianas de 9 listas; rodar com
+`cargo test -p victory-gpu --lib --all-features mesh_indirect::price -- --ignored --nocapture`). Em µs por chamada:
+
+| como a chamada chega à placa | cálculo, 1 grupo | cálculo, 4 grupos | desenho, 1 grupo | gravar a lista (cálculo / desenho) |
+|---|---|---|---|---|
+| uma por uma, a partir de um registro (hoje) | 0,105 | 0,336 | 0,133 | 0,33 / 0,39 |
+| idem, dois programas alternados | 0,272 | — | 0,379 | 0,48 / 0,72 |
+| todas numa execução, uma constante em cada | 0,100 | — | 0,401 | 0,015 / 0,024 |
+| todas numa execução, com tudo o que uma chamada troca (constante, bloco, saídas) | **0,450** | 0,505 | **1,035** | 0,05 / 0,06 |
+
+- **O lote está descartado:** nesta placa, trocar endereços dentro de uma execução custa de 4 a 8 vezes o que custa trocá-los na lista.
+  Em ~3.800 chamadas por quadro ele poria ~1,3 ms no cálculo e ~3,4 ms nos desenhos, para tirar ~1,2 ms de CPU.
+- **A regra é por grupo, não por chamada:** uma chamada vazia custa ~0,1 µs, e cada grupo a mais ~0,08 µs mesmo com um programa mínimo.
+  Os ~0,11 µs por grupo do jogo são, então, quase só o piso de pôr 128 threads para rodar e escrever a saída. As 36 % de chamadas
+  vazias custam ~0,15 ms, não ~2. O que resta para as malhas é rodar menos grupos ou fazer cada um escrever menos.
+- Trocar de programa custa 0,17 µs no cálculo e 0,25 no desenho. Ordenar por programa vale no máximo ~0,3 ms por quadro.
+
+## 2026-12-24, 11h: os vértices das malhas gravados por atributo (`VICTORY_MESH_BY_ELEMENT`)
+
+O tradutor gravava cada vértice um dword por vez, um vértice depois do outro, com 4 dwords por atributo. Cada thread caía numa linha
+de memória diferente. Agora cada atributo fica junto (o de todos os vértices do grupo lado a lado), só com as colunas que tem, numa
+gravação só. Os valores são os mesmos.
+
+Bancada (`mesh_indirect::shape`, sem o jogo), µs por grupo, gravar / desenhar:
+
+| ordem | 2 atributos | 8 atributos | 20 atributos |
+|---|---|---|---|
+| vértice após vértice, dword por dword (antes) | 0,030 / 0,030 | 0,137 / 0,089 | 0,902 / 0,292 |
+| atributo após atributo, inteiro (agora) | 0,030 / 0,030 | 0,103 / 0,088 | **0,243 / 0,213** |
+
+No jogo (cela e corredor, 230 a 345 s, mesmo next151, `VICTORY_RT_STAMPS=3`, 109 relatórios cada), ms da placa por quadro:
+
+| trecho | `by0-k` (`=0`) | `by1-k` (ligado) |
+|---|---|---|
+| malhas nas texturas de cor | 12,08 | 9,31 |
+| malhas em mapas de 256x256 | 5,90 | 5,00 |
+| mapa do sol (1280x5120) | 4,07 | 3,22 |
+| lâmpadas (768x768) | 3,77 | 3,06 |
+| **todas as malhas** | **26,43** | **21,53** |
+| o resto da placa | 23,33 | 23,30 |
+
+- **−4,9 ms de placa por quadro** (−19 % nas malhas). O quadro inteiro foi de 75,4 para 74,4 ms, mas as duas rodadas gravavam imagens.
+- As duas rodaram com a placa já falhando (S43): os tempos valem para comparar, as imagens não. **Falta conferir a imagem com a placa boa**
+  e medir o fps sem gravação.
+- Os programas mais usados passam de ~480 para ~390 MB gravados por quadro.
+- Os 659 programas de malha foram traduzidos com a ordem nova, sem nenhuma falha; os testes do tradutor (337) e da camada gráfica (580) passam.
+
+## 2026-12-24, 14h às 16h: a ordem nova com a placa boa, e o custo dos consertos de imagem
+
+Placa conferida antes e depois (`cardcheck`, 0 erros). Versão `next151`.
+
+- **Imagem da ordem nova igual à da antiga** na cela e no corredor (`by2-k` antiga, `by3-k` nova, 1.654 e 1.480 quadros).
+- Malhas na cela (230 a 345 s): 22,57 → **19,23 ms** de placa por quadro (−3,3); o resto 23,16 → 23,27.
+
+Custo de cada conserto, `ab151-k`, 40 min andando pela história, 262 fases de 8 s, quadro mediano de 65,1 ms (erro de ±0,27 ms em cada):
+
+| chave | mediana | média |
+|---|---|---|
+| `VICTORY_READ_AT_ONCE` | +0,09 | −0,04 |
+| `VICTORY_SAME_VIEW` | +0,51 | +0,26 |
+| `VICTORY_SLOTS_AT_SUBMIT` | +0,52 | +0,35 |
+| `VICTORY_COPY_RECORDS` | +0,71 | +1,01 |
+| `VICTORY_REUSED_PAGES` | −0,13 | −0,16 |
+
+Os cinco juntos: perto de 1,7 ms, uns 2,6 % do quadro.
+
+**Fps da ordem nova sem gravar imagem (nova, antiga, antiga, nova: `by7-k` a `by10-k`), mediana do quadro em ms:**
+
+| trecho | by7 nova | by8 antiga | by9 antiga | by10 nova |
+|---|---|---|---|---|
+| cela, 196–290 s | 62,2 | 64,6 | 62,5 | 67,3 |
+| corredor, 290–345 s | 56,9 | 56,7 | 66,0 | 74,6 |
+| 345–460 s | 57,0 | 52,0 | 52,5 | 52,2 |
+| 460–575 s | 48,6 | 49,0 | 50,2 | 47,2 |
+
+**Não há ganho que se veja** nesses trechos: a diferença muda de sinal de um par para o outro e as paradas por falta de RAM pesam mais.
+Os 3,3 ms de placa foram medidos com as marcas de tempo, que põem os trabalhos em fila; sem elas parte disso já corria ao lado de outra
+coisa. Na loja, um par só (`by5-k`, `by6-k`): −0,9 a −2,9 ms. Falta repetir lá.
+
+## 2026-12-24, 18h: o que ocupa a VRAM na loja (`cen1-k`, `VICTORY_CENSUS=1`, next152)
+
+6.814 de 7.367 MB em uso. Os nomes somam 7.451 MB (há buffers postos dentro de outros, contados duas vezes).
+
+| tipo | quantos | MB na placa |
+|---|---|---|
+| texturas (2,5 GB do título, 1,2 GB de alvos de desenho) | 35.405 | 3.726 |
+| **buffers de passagem do que sobe para as cópias (`host/upq.rs`)** | **14** | **1.472** |
+| buffers do título | 3.502 | 889 |
+| janelas de memória do título | 200 | 836 |
+| saída dos programas de malha | 1 | 256 |
+| gêmeas de profundidade | 126 | 106 |
+| o resto | | ~165 |
+
+Na memória do PC que a placa lê: 849 janelas com 3.588 MB, buffers do título 883 MB, rascunho das listas 638 MB, passagem de texturas 192 MB.
+
+- **Os 14 buffers de passagem servem a uns 10 MB por quadro.** Cada um crescia até o maior envio que já fez e não encolhia mais (1.376 MB já
+  na cela). Conserto: `VICTORY_UP_SHRINK`, a medir.
+- Alvos de desenho: 254 MB em formas que ninguém usa há mais de 5 s; três de 3840x2160 em uso a cada quadro somam 104 MB (por ver por que o
+  título ainda desenha em 4K com a escala em 0,4).
+
+## 24/12, 20:15: 30 por segundo na janela, sem o jogo (`VICTORY_STEADY`)
+
+Quadros irregulares entregues ao código de apresentação real, na RX 580: **de 19,94 por segundo saem 30,00; de 12,16 saem 29,95**. Intervalos,
+condições e o que isto não prova: `GERACAO-DE-QUADROS.md`. Três rodadas do primeiro ensaio: 30,01, 30,00 e 30,00.
+
+## 25/12, 01h às 02h: a chegada ao escritório com o pool de texturas, e a conta da cela
+
+Quadros reais por segundo, em trechos de 10 s (coluna de quadros do `memwatch.csv`), todas com `VICTORY_STEADY=30`:
+
+| segundo | `std5-k` (sem pool) | `pool2-k` (com pool) | `shr1-k` (sem pool, placa na S43) |
+|---|---|---|---|
+| 580 | 7,4 | 8,9 | 17,5 |
+| 590 | 5,7 | 14,2 | 4,3 |
+| 600 | 5,9 | 3,2 | 6,5 |
+| 610 | 5,4 | 5,0 | 4,2 |
+| 620 | 5,3 | 4,6 | 3,6 |
+| 630 | 3,4 | 11,1 | 2,5 |
+| 640 | 14,5 | 18,2 | 2,4 |
+| 650 | 17,1 | 18,3 | 12,9 |
+| depois | 16,6 a 18,0 | 18,3 a 18,7 | 15,4 a 18,3 |
+
+Texturas no pior quadro: 265 em 11,5 ms com o pool; 512 em 598 a 1.385 ms sem ele. Placa: 6.989 MB em média com o pool, 6.205 na `shr1-k`.
+Uma rodada de cada, por isso o pool ainda não está no perfil.
+
+A cela (`sgc1-k`, LTO, `VICTORY_RT_STAMPS=3`, 54 relatos dos 05:57:20 aos 05:58:15 UTC), por quadro de 83,8 ms: trechos do jogo 60,1 ms, vãos
+dentro das listas 3,3, comparação das cópias 0,9, o que sobe 0,7, resumos refeitos 0,2, vãos entre janelas 12,7 e placa sem trabalho 12,1. (A
+soma passa do quadro porque cada marca espera a placa esvaziar.) Dos trechos, malhas: programas 17,3 ms em 319, misturados 11,5, desenhos 1,7;
+sem malha 23,9.
+
+## 28/12: a primeira rodada com o cache da placa vazio
+
+Média de fps por meio minuto, desde a entrada no mundo (blocos de textura, `VICTORY_PIPELINE_LOW_MEMORY=1`):
+
+| | 0–30 s | 30–60 | 60–90 | 90–120 | 120–150 | 150–180 | 180–210 | 210–240 | primeira cena certa |
+|---|---|---|---|---|---|---|---|---|---|
+| `cold1-k` (next197: espera em todo quadro) | 2,8 | 3,5 | 3,4 | 3,7 | 3,5 | 3,6 | 3,4 | 6,0 | antes de ~135 s |
+| `cold2-k` (next198: espera uma vez só, retirado) | 6,2 | 11,4 | 15,7 | 16,0 | 17,3 | 17,5 | 13,8 | 11,3 | ~220 s, ainda sem o cabelo aos 270 s |
+
+- Programas prontos por segundo: 3,6 contra 1,3. Desenhos por quadro aos 3 min: 1.050 contra 740.
+- Com o cache cheio (`lim3-k`): 0 ms de espera por programa.
+
+## 28/12: 120 minutos sem trava, e o preço das normais certas
+
+| passagem | versão | minutos | quadros | travas | medidores |
+|---|---|---|---|---|---|
+| `due1-k` | next185 | 40 | 37.490 | 0 | conferência das texturas e das leituras de vagas |
+| `lim2-k` | next186 | 40 | 38.160 | 0 | nenhum |
+| `lim3-k` | next186 | 40 | 38.529 | 0 | nenhum |
+
+Todas com blocos de textura (`TEXTURE_POOL=1`, `POOL_SMALL=1`), `BUFFER_PLAIN=1` e todas as proteções.
+
+Na repetição do quadro `rec3` (medianas de 24 voltas): 100,1 ms com as normais interpoladas (tradutor 7) e 101,7 ms com as constantes, dentro da
+variação. A conferência da ferramenta (os mesmos programas do jogo, sem mudança) dá 54,5 dB contra a imagem gravada.
+
+## 28/12, manhã: os defeitos de um quadro na loja
+
+Passadas de 25 min com as mesmas teclas, gravação da janela, contadas por `flk.py`. A placa deu 0 pixels e 0 palavras erradas antes e depois de cada uma.
+
+| passada | versão | loja | sol vermelho | sala some | outro defeito | vagas nulas achadas no envio |
+|---|---|---|---|---|---|---|
+| `al4-k` | antiga, sem o conserto das vistas nulas | ~437 s | 1 | 0 | | não contadas (5 vagas vazias) |
+| `al6-k` | antiga, com ele | ~670 s | 0 | 3 | | 1.899 de bloco, 13 de textura |
+| `al9-k` | antiga, com ele | ~585 s | 0 | 1 | | |
+| `al7-k` | nova (next212) | ~670 s | 0 | 0 | | 2.901 de bloco, 20 de textura |
+| `al8-k` | nova (next213) | ~670 s | 0 | 0 | 1 triângulo de parede | 1.464 de bloco, 24 de textura |
+
+Antiga: `87de470d1` com medidores. Nova: `7888251d3` com o que entrou depois. Nenhuma travou (125 min). O fps destas passadas não serve: há medidores e gravação.
+
+## 28/12, 18:23: quadros reais da versão otimizada, sem gravação de tela (`fp1-k`, next214, 25 min, `play.ps1` como sai)
+
+| trecho | quadros reais por segundo | segundos abaixo de 10 | abaixo de 5 |
+|---|---|---|---|
+| cela e corredor (240 a 720 s) | 19,2 | 8 de 468 | 0 |
+| chegada à loja (720 a 800 s) | 12,7 | 26 de 77 | 7 |
+| loja (800 a 1.510 s) | 15,5 | 11 de 680 | 0 |
+
+Dos 240 s ao fim: 16,5 em média; 85 % dos trechos de 10 s abaixo de 20 e 38 % abaixo de 15. Loja: ~1.900 desenhos por quadro, 56 ms na thread que envia.
+RAM livre mínima 372 MB; placa até 6.979 MB. Placa certa antes e depois, sem trava.
+
+`VICTORY_SHOW_AT_LANDING` alternado a cada 10 s, cada fase contra as vizinhas: −1,3 ms (±0,7) na cela, +0,6 ms (±0,2) na loja: não paga os 4 ms das
+proteções. Fica ligado porque é assim que as passadas limpas rodaram.
+
+`har1-k` e `har2-k` (paradas na janela da cela, com gravação de tela): 17,6 e 17,9 reais, sem nenhum trecho abaixo de 16,8.
+
+## 2026-12-29: o tempo da placa por passe, na cela e na loja
+
+`cost1-k` (next219, `play.ps1` como sai, `VICTORY_RT_STAMPS=3`), `$TEMP/cost.py`, ms da placa por quadro; cela 260 a 440 s (174 relatórios),
+loja 1.000 a 1.190 s (184) e 1.260 a 1.480 s (211).
+
+| parte | cela | loja | loja, outro ponto |
+|---|---|---|---|
+| todos os trechos | 46,3 | 55,6 | 53,0 |
+| malhas nas texturas de cor (contas, desenho, registros) | 8,4 | 14,4 | 12,9 |
+| mapa do sol 1280x5120 (idem) | 3,6 | 7,9 | 7,0 |
+| malhas em mapas de 256x256 (contas e desenho) | 2,2 | 0,9 | 1,1 |
+| resolução das sondas de luz (`CS_ScreenProbes_TemporalResolve`) | 3,0 | 3,0 | 3,0 |
+| TAA (`CS_TAA2_Resolve`) | 2,7 | 2,8 | 2,8 |
+| pele calculada (`CSComputeSkinning`, 80 por quadro na loja) | 0,3 | 0,8 | 0,9 |
+| fora de qualquer trecho | 10,2 | 12,7 | 12,3 |
+| disso, a placa sem trabalho | 4,5 | 5,2 | 6,0 |
+
+A loja custa 9,3 ms a mais que a cela, e 10,3 disso são malhas (o resto cai um pouco): 6,0 na imagem e 4,3 na sombra do sol.
+
+## 2026-12-29: a RAM livre até a loja, antes e depois do conserto da tabela de formas (S58)
+
+Mesmo caminho e mesmos 17 min, `VICTORY_STEADY=30`: `way1-k` (next222, sem o conserto, com gravação) e `way2-k` (next224, com ele, sem gravação).
+RAM livre em MB, mínima / mediana; janelas = maior valor de `windows_mb`.
+
+| trecho (s) | `way1-k` | janelas | `way2-k` | janelas |
+|---|---|---|---|---|
+| 240 a 450 (cela) | 789 / 1.262 | 3.124 | 1.420 / 1.958 | 3.108 |
+| 450 a 690 (cela e caminho) | 551 / 772 | 3.076 | 1.876 / 2.192 | 3.052 |
+| 690 a 760 (chegada) | 351 / 586 | 4.548 | 973 / 2.134 | 4.036 |
+| 760 a 900 (chegada) | 586 / 712 | 4.504 | 495 / 621 | 4.632 |
+| 900 a 1.020 (loja) | 532 / 586 | 4.380 | 608 / 685 | 4.412 |
+
+Alocações nossas no fim: 1.781 e 1.323 MB. fps reais (médias): 16,2 / 17,8 / 13,4 / 14,0 na `way1-k`; 16,6 / 18,9 / 13,6 / 13,1 na `way2-k`, que tem
+a pausa de 6 em 6 s (S45) dos 645 s ao fim: do caminho em diante ela não serve para comparar fps nem FG. Na `way1-k` a tela mostrou 30,0 na cela, 27,3
+no caminho (pior vão 2.066 ms) e 29,9 na loja.
+
+## 2026-12-29: tirar do working set a memória que a placa já tem (`VICTORY_COOL_TEXTURES` e `VICTORY_COOL_WINDOWS` a 10 s), até a loja
+
+next226 (LTO de `82be05b06`), `VICTORY_STEADY=30`, 16 min cada, na ordem com / sem / sem / com; a pausa de 6 em 6 s (S45) nas quatro. fps reais fora
+dessa pausa (`$TEMP/out6.py`), leitura do disco pelos contadores do Windows (`$TEMP/pag.ps1`).
+
+| | `cool2-k` com | `cool3-k` com | `way3-k` sem | `way4-k` sem |
+|---|---|---|---|---|
+| cela (240 a 450 s) | 16,5 | 16,5 | 17,1 | 16,5 |
+| cela e caminho (450 a 690 s) | 18,7 | 18,1 | 19,4 | 18,1 |
+| antes da chegada (690 a 760 s) | 20,6 | 19,5 | 20,9 | 20,0 |
+| chegada (760 a 900 s) | 13,7 | 15,3 | 15,4 | 13,9 |
+| loja (900 a 960 s) | 14,3 | 14,3 | 14,3 | 13,2 |
+| segundos abaixo de 10 quadros na chegada | 23 de 116 | 14 de 108 | 20 de 110 | 22 de 106 |
+| páginas lidas por segundo (690 a 900 s) | 3.540 | 3.624 | 3.919 | 4.028 |
+| RAM livre mínima na chegada (MB) | 539 | 574 | 513 | 504 |
+
+No fim, 2,7 a 2,8 GB de texturas e 5,1 a 6,1 GB de janelas saíram; do que foi revisto 20 s depois, 18 % e 5 % tinham voltado. Fica desligado.
+
+## 29/12, leitura dos arquivos do jogo sem o cache do Windows, até a loja
+
+next226 (LTO, `82be05b06`), `VICTORY_STEADY=30`, 16 min cada, na ordem com / sem / sem / com `VICTORY_DSTORAGE_IO=direct`.
+Quadros reais por segundo fora da pausa de 6 s (`$TEMP/out6.py`); disco por `$TEMP/pag2.ps1` e `$TEMP/io.py`.
+
+| | `io1-k` direto | `io2-k` direto | `way5-k` cache | `way6-k` cache |
+|---|---|---|---|---|
+| cela (240 a 450 s) | 15,9 | 16,3 | 15,9 | 16,4 |
+| cela e caminho (450 a 690 s) | 18,1 | 19,0 | 17,6 | 18,4 |
+| antes da chegada (690 a 760 s) | 21,3 | 19,9 | 21,7 | 20,4 |
+| chegada (760 a 900 s) | 15,8 | 17,9 | 16,0 | 18,1 |
+| loja (900 a 960 s) | 13,8 | 16,0 | 13,8 | 14,6 |
+| segundos abaixo de 10 quadros na chegada | 17 de 105 | 12 de 113 | 16 de 105 | 11 de 105 |
+| disco C: lido / pedido pelo jogo (MB/s, 690 a 900 s) | 32 / 31 | 27 / 26 | 24 / 27 | 11 / 24 |
+| buscas de página no disco por segundo (690 a 900 s) | 27 | 22 | 614 | 231 |
+
+Fica como estava (`handles`).
+
+## 2026-12-29 (noite): 44 minutos seguidos (`long1-k`, next229)
+
+`VICTORY_STEADY=30`, `VICTORY_LATE_MARKS=1`, todas as proteções; TV desligada até os ~27 min. Reais fora da pausa de seis segundos (`out6.py`):
+
+| trecho (s) | média | mediana | 10 % piores | segundos abaixo de 10 fps |
+|---|---|---|---|---|
+| 240–450 (cela) | 17,3 | 17,0 | 13,8 | 3 de 164 |
+| 450–690 (cela) | 18,5 | 18,0 | 14,0 | 2 de 186 |
+| 690–760 (caminho) | 20,0 | 20,9 | 16,0 | 1 de 49 |
+| 760–900 (chegada) | 19,0 | 20,0 | 13,0 | 6 de 102 |
+| 900–960 (chegada) | 14,6 | 16,8 | 6,0 | 11 de 44 |
+| 960–1.500 (loja) | 16,4 | 17,0 | 13,9 | 9 de 407 |
+| 1.500–2.050 (loja) | 14,0 | 13,9 | 11,9 | 21 de 498 |
+| 2.050–2.640 (loja, parado) | 13,6 | 13,9 | 11,8 | 16 de 564 |
+
+Memória do programa: 19.423 MB (960 s), 19.401 (1.800 s), 19.387 (2.600 s). Livre no PC ~1 GB. Na placa 6.975 a 6.983 MB de 7.367.

@@ -680,6 +680,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "victory-formats"
 version = "0.1.0"
 
@@ -716,6 +723,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "victory-deflate",
  "victory-formats",
  "victory-gpu",
  "victory-loader",

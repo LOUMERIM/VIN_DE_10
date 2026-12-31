@@ -197,6 +197,15 @@ fn lowered_with_max_primitives(
     prims: bool,
     max_primitives: u32,
 ) -> (HostShader, MeshLayout) {
+    lowered_of(as_compute, prims, max_primitives, outputs())
+}
+
+fn lowered_of(
+    as_compute: bool,
+    prims: bool,
+    max_primitives: u32,
+    outputs: Vec<SigElement>,
+) -> (HostShader, MeshLayout) {
     let mut native = program(prims);
     let StageIo::Ms(mesh) = &mut native.io else {
         unreachable!()
@@ -207,7 +216,6 @@ fn lowered_with_max_primitives(
     let res =
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let outputs = outputs();
     let l = lower::lower(&lower::Parts {
         native: &native,
         p: &p,
@@ -227,7 +235,7 @@ fn lowered_with_max_primitives(
         threads: 3,
         max_vertices: 3,
         max_primitives,
-        vertex_dwords: 4 * outputs.len() as u32,
+        vertex_dwords: super::mesh_vs::vertex_dwords(&outputs),
         primitive_dwords: 4 * prim_outputs(prims).len() as u32,
     };
     (s, layout)
@@ -244,6 +252,7 @@ fn fallback_vs_with(layout: &MeshLayout, prims: bool) -> HostShader {
         mesh_vs::vertex_shader(
             &outputs(),
             &prim_outputs(prims),
+            layout.max_vertices,
             layout.vertex_dwords,
             layout.primitive_dwords,
         ),
@@ -634,12 +643,13 @@ fn a_mesh_program_run_as_compute_writes_its_vertices_and_triangles() {
         let mut want_vertices = Vec::new();
         let mut want_indices = Vec::new();
         for g in 0..groups {
+            // A group's SV_Position of every vertex, then their TEXCOORD0.
             for lane in 0..3u32 {
-                let n = lane as f32;
                 let y = 2.0 * (lane & 1) as f32 - 1.0;
-                // SV_Position, then TEXCOORD0.
-                want_vertices.extend([f(n - 1.0), f(y), f(0.0), f(1.0)]);
-                want_vertices.extend([f(n), f(1.0), f(2.0), f(0.0)]);
+                want_vertices.extend([f(lane as f32 - 1.0), f(y), f(0.0), f(1.0)]);
+            }
+            for lane in 0..3u32 {
+                want_vertices.extend([f(lane as f32), f(1.0), f(2.0), f(0.0)]);
                 want_indices.extend(match lane {
                     0 => [3 * g, 3 * g + 1, 3 * g + 2],
                     _ => [0, 0, 0],
@@ -651,6 +661,30 @@ fn a_mesh_program_run_as_compute_writes_its_vertices_and_triangles() {
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+#[test]
+fn a_vertex_takes_the_columns_its_elements_have() {
+    let mut narrow = outputs();
+    narrow[1].cols = 3;
+    let (cs, layout) = lowered_of(true, false, 3, narrow);
+    assert_eq!(layout.vertex_dwords, 7);
+    let host = Host::new(false)
+        .or_else(|_| Host::new(true))
+        .expect("an SM 6.6 hardware or WARP device");
+    let [vertices, _] = run_compute(&host, &cs, &layout, 2).unwrap();
+    let f = f32::to_bits;
+    let mut want = Vec::new();
+    for _ in 0..2 {
+        for lane in 0..3u32 {
+            let y = 2.0 * (lane & 1) as f32 - 1.0;
+            want.extend([f(lane as f32 - 1.0), f(y), f(0.0), f(1.0)]);
+        }
+        for lane in 0..3u32 {
+            want.extend([f(lane as f32), f(1.0), f(2.0)]);
+        }
+    }
+    assert_eq!(vertices, want);
 }
 
 #[test]
@@ -1025,7 +1059,7 @@ fn bench_lowered() -> (HostShader, MeshLayout) {
         threads: 32,
         max_vertices: 32,
         max_primitives: 32,
-        vertex_dwords: 4 * outputs().len() as u32,
+        vertex_dwords: super::mesh_vs::vertex_dwords(&outputs()),
         primitive_dwords: 0,
     };
     (s, layout)

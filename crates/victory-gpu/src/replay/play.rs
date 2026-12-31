@@ -433,17 +433,31 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
     let pipelines: HashMap<u32, &str> =
         frame.pipelines.iter().map(|p| (p.id, p.name.as_str())).collect();
+    // What the capture holds of each: bytes, and how many of them all zero.
+    let mut held: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+    for c in &frame.contents {
+        let h = held.entry(c.res).or_insert((0, 0, c.file));
+        h.0 += c.len;
+        h.1 += if c.file == ZERO { c.len } else { 0 };
+        h.2 = h.2.min(c.file);
+    }
     for r in &frame.resources {
+        let kept = match held.get(&r.id) {
+            None => "nothing kept".to_owned(),
+            Some((all, zero, _)) if all == zero => format!("{all} bytes kept, zeros"),
+            Some((all, zero, at)) => format!("{all} bytes kept from {at:#x}, {zero} in pieces of zeros"),
+        };
+        let kept = format!("{kept}{}", if r.idle { ", idle" } else { "" });
         if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
             let place = match &r.place {
                 Place::Committed { props, .. } => format!("{:?}", gpu::seen(props)),
                 other => format!("{other:?}"),
             };
-            line(&format!("buffer {} {} bytes, {place}: {}", r.id, r.desc.width, r.name));
+            line(&format!("buffer {} {} bytes, {place}: {} ({kept})", r.id, r.desc.width, r.name));
         } else {
             let d = &r.desc;
             line(&format!(
-                "texture {} {}x{}x{} mips {} f{}: {}",
+                "texture {} {}x{}x{} mips {} f{}: {} ({kept})",
                 r.id, d.width, d.height, d.depth, d.mips, d.format, r.name
             ));
         }
@@ -767,8 +781,12 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not zeroed; and not
+        // resident: the host brings such a texture or heap in itself
+        // (VICTORY_WAIT_RESIDENT), a replay does not, and all that was copied
+        // or written to one was lost (the frames recorded with it came out
+        // black).
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -3450,11 +3468,29 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
 }
 
 fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
+    // The Direct3D the title ran with (`VICTORY_D3D12_AGILITY`): without it a
+    // Windows 10 host takes no shader of model 6.6, which nearly all are.
+    let agility = match victory_shader::emit::agility::Factory::load() {
+        Ok(Some(f)) => {
+            f.apply_global();
+            tracing::info!(version = f.version, "Agility SDK ready");
+            Some(f)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "Agility SDK not loaded: the system's Direct3D");
+            None
+        }
+    };
     // SAFETY: plain creation and queries.
     unsafe {
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
-            match D3D12GetDebugInterface(&mut layer) {
+            let got = match agility {
+                Some(f) => f.debug().map(|l| layer = Some(l)),
+                None => D3D12GetDebugInterface(&mut layer),
+            };
+            match got {
                 Ok(()) => layer.iter().for_each(|l| {
                     l.EnableDebugLayer();
                     // Every shader access checked on the card: very slow.
@@ -3469,7 +3505,10 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
         }
         if breadcrumbs {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-            D3D12GetDebugInterface(&mut dred)?;
+            match agility {
+                Some(f) => dred = f.dred().ok(),
+                None => D3D12GetDebugInterface(&mut dred)?,
+            }
             if let Some(dred) = dred {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
@@ -3494,9 +3533,10 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
             );
         }
         let mut device: Option<ID3D12Device> = None;
-        match &adapter {
-            Some(a) => D3D12CreateDevice(a, D3D_FEATURE_LEVEL_12_0, &mut device)?,
-            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+        match (&adapter, agility) {
+            (Some(a), Some(f)) => device = Some(f.create_device(a)?),
+            (Some(a), None) => D3D12CreateDevice(a, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            (None, _) => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
         }
         let device = device.context("no device")?;
         let info = device.cast::<ID3D12InfoQueue>().ok();

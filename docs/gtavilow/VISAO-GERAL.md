@@ -1,4 +1,26 @@
-# Visão geral do desempenho (22/12/2026, noite)
+# Visão geral do desempenho (30/12/2026, 21:58)
+
+## Onde estamos em 30/12
+
+**Meta (D-105):** 20 quadros reais firmes e 30 na tela pela geração de quadros, com folga. **Hoje:** 30 na tela na cela, no corredor e na loja; reais 19 na cela e no
+corredor, 14 a 15 na loja. O que falta é a chegada à loja, onde sobram paradas de 0,4 a 1,8 s.
+
+| O que | Como está | Onde ler |
+|---|---|---|
+| Trava da placa | duas causas nossas, achadas e protegidas; passadas limpas desde 28/12 | D-094 a D-096, D-100 |
+| Memória que crescia | consertada (44 min, parada) | S58 |
+| Rostos pretos, cabelo que estoura, polígonos de um quadro, braço do guarda | consertados; o braço em 4 de 5 passadas | D-098 a D-106 |
+| Chegada à loja | sobra leitura do disco; 12 leitores ou prioridade baixa não resolvem. Em teste: 4 leitores em prioridade normal | S14, D-108, D-110 |
+| Geração: faixas pretas | consertada, vista no jogo | S60, D-111 |
+| Geração: fios no rosto, rosto que vira, pontilhado e listras | consertados nos quadros guardados; **falta ver no jogo** (next241) | S62 a S64 |
+| Geração: mãos rasgadas nas paradas longas | aberta; a `rdf3-k` guarda os quadros | S61 |
+| Custo da geração | 3,8 a 4,2 ms por quadro do jogo, com 2 quadros gerados | `what_each_pass_costs` |
+
+**O que espera o usuário:** o login no GitHub (nada enviado desde o commit `8d6e14939`), a escolha entre v0.4.0 completa e v0.3.1 só com a proteção, e o que entra no
+`play.ps1` (`VICTORY_STEADY=30` com `VICTORY_STEADY_FILL=12`). **O que espera o Claude:** trocar a `target\diag` do usuário, que ainda é de antes das proteções da trava,
+assim que a next241 passar nas rodadas de 31/12.
+
+## Como estava em 23/12, de madrugada
 
 ## O que mudou em 21 e 22/12: de ~14,2 para ~20 fps parado
 
@@ -15,9 +37,14 @@ Números do perfil low na cela, parado. `ms` é o ganho por quadro, medido ligan
 | A fatia de cada programa de mesh do tamanho dele (D-082) | −1,3 ms (±0,5) |
 | As ajudantes da thread de envio com a prioridade dela (D-083) | −0,8 ms (±0,2) |
 | Só as texturas escritas conferidas de novo; as cópias percorridas uma vez (D-083) | −1,1 e −0,4 ms (±0,3) |
+| Os buffers das cópias guardados para a próxima; as vistas do heap olhadas a cada 64 quadros (D-084, 23/12) | −1,6 ms (±0,2) e −1,0 ms (±0,2); 20,6 fps parado |
+| Das tabelas feitas para um desenho, só os slots que o shader lê (D-086, 23/12) | −0,4 ms (±0,2); ~21 fps parado |
 | Alocadores de comando divididos (D-081) | nenhum fps parado; o fim da queda por memória ao andar |
 | O passe que sombreia o que os raios acertam fica de fora (sem os raios, nada é acertado) | ~1 ms, não separado do ruído |
 
+- **Três defeitos de imagem vistos pelo usuário (23/12).** Texturas pretas, rostos inclusive, e a boca da Lúcia: a textura antiga
+  agora fica até a nova chegar (D-087). Polígonos que piscam: a placa escrevia tarde em memória que o título já usava (D-088).
+  Em aberto: a pele do rosto que some por um quadro, 1 a 3 vezes por minuto, e restos pretos de um quadro.
 - **Duas quedas com causa e conserto.** A do aviso adiantado: o que a placa escrevia tarde entrava por cima de memória que o título
   já tinha reaproveitado (D-077). E uma no driver da AMD: um registro de sampler num heap de views (D-080), defeito antigo.
 - **E uma terceira, só ao andar:** a memória do PC que a placa pode usar (7,46 GB) acabava. Cada alocador de comando ocupava 1 MB
@@ -25,7 +52,15 @@ Números do perfil low na cela, parado. `ms` é o ganho por quadro, medido ligan
 - **Estabilidade:** 40 min com movimento desde o 5º minuto, sem queda, com o `play.ps1` como sai (`mov67-k`): 19,7 fps parado
   (20,4 pela média por segundo), 18–19 andando, ~1 min a 2–13 fps na troca de região, 15–16 depois dela. E 40 min parado com o
   estresse que provocava a primeira queda (`slow60-u1`, com o exe do meio-dia).
-- **Para 30 fps** a placa tem de fazer ~30 % menos: ela trabalha ~47 ms por quadro e fica só ~3 ms parada.
+- **Imagem (D-085, 23/12):** ~530–760 vistas de buffer por quadro, as que começam fora de 16 bytes, ficavam nulas, e os shaders
+  liam zeros nelas. Agora nenhuma. Conferido só na cela, onde a diferença é mínima.
+- **Queda rara, aberta (S31):** o título lê um dado dele mesmo que está estragado (`+0xa1fa8e`). Cinco vezes, sempre parado, antes
+  e depois da v0.3.0; 40 min com rastreio não a pegaram.
+- **23/12: a 20 fps o limite é a CPU, não mais a placa.** Com o mundo a 422x237 o quadro leva os mesmos ~50 ms. Dos 12
+  processadores lógicos, 9,7 estão ocupados, e metade da corrente do quadro passa pelas threads que traduzem as listas do jogo.
+  Os buffers das cópias guardados e as vistas olhadas menos vezes: −1,6 e −1,0 ms (D-084).
+- **Para 30 fps** as duas têm de fazer ~30 % menos: a placa ainda trabalha ~47 ms por quadro.
+  Com os cortes de CPU de 23/12 a placa voltou a ficar só ~1,6 ms parada por quadro (`ab84-k`): cortar só um lado não rende mais.
 - **Onde podem estar:** as comparações das cópias numa fila de compute nossa (~1,5–2 ms, complexo). O passe
   `34fb51b8` (3 ms) parece limitado pela memória da placa: ~9 ns por pixel, com ~50 leituras e escritas em cada um.
 

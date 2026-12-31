@@ -293,5 +293,7 @@ pub(super) fn record(
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);
+        #[cfg(feature = "diagnostics")]
+        crate::host::layer::look();
     }
 }

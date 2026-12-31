@@ -29,6 +29,12 @@ pub(super) mod intersect;
 /// so it shares the emitter's state.
 #[path = "trig.rs"]
 mod trig;
+pub(super) mod earlier;
+pub(super) mod nest;
+
+/// What a mesh program run as compute writes, a child module too.
+#[path = "mesh_out.rs"]
+mod mesh_out;
 
 type Why = &'static str;
 
@@ -459,6 +465,7 @@ struct Lower<'a> {
     /// Latches whose iteration count the loop's exiting branch already took
     /// ([`limit_exit`]): the counted value, by the latch's IR block.
     latch_next: HashMap<usize, V>,
+    nest: nest::Nest,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2589,6 +2596,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             latch_next: HashMap::new(),
+            nest: nest::Nest::default(),
         }
     }
 
@@ -3240,6 +3248,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_nest();
         self.cur = self.s.entry;
         self.find_sections();
         if self.s.mesh_vs {
@@ -3253,6 +3262,7 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.nest_enter(b);
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -5810,49 +5820,6 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
-    }
-
-    /// Mesh run as compute: stores `vals` (consecutive dwords) for vertex or
-    /// primitive `slot` of this group in mesh output UAV `out`, at dword
-    /// `dword` of its record. See [`super::MeshLayout`] for the layout.
-    fn mesh_out_store_at(&mut self, out: u8, slot: V, dword: u32, vals: &[V]) {
-        let mesh = self.s.mesh.expect("mesh");
-        let (per_group, record) = match out {
-            MESH_VERTICES => (mesh.max_vertices, 4 * self.s.outputs.len() as u32),
-            MESH_INDICES => (mesh.max_primitives, 3),
-            _ => (mesh.max_primitives, 4 * self.s.prims.len() as u32),
-        };
-        let c = self.cur;
-        let g = self.mesh_group_id();
-        let n = self.s.m.i32(per_group);
-        let first = self.s.m.bin(c, Bin::Mul, g, n);
-        let index = self.s.m.bin(c, Bin::Add, first, slot);
-        let rec = self.s.m.i32(record * 4);
-        let base = self.s.m.bin(c, Bin::Mul, index, rec);
-        let within = self.s.m.i32(dword * 4);
-        let off = self.s.m.bin(c, Bin::Add, base, within);
-        let h = self.s.mesh_out_handle(out);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mut args = vec![h, off, iu];
-        args.extend(vals);
-        args.resize(3 + 4, iu);
-        args.push(self.s.m.i8((1u8 << vals.len()) - 1));
-        args.push(self.s.m.i32(4));
-        let void = self.s.t.void;
-        self.s
-            .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
-    }
-
-    fn mesh_out_store(&mut self, out: u8, slot: V, vals: &[V]) {
-        self.mesh_out_store_at(out, slot, 0, vals);
-    }
-
-    /// Mesh run as compute: the group's number (its id in x).
-    fn mesh_group_id(&mut self) -> V {
-        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
-            unreachable!()
-        };
-        g
     }
 
     /// Mesh as vertex shader ([`mesh_vs_on`]): the group and the thread of
@@ -13408,7 +13375,10 @@ impl<'a> Lower<'a> {
                     )
                 }
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let (h, off) = match self.earlier(used.map(|u| u.kind), off) {
+                        Some(earlier) => earlier,
+                        None => (self.handle(site, src, false, (11 | u, 0))?, off),
+                    };
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -13656,6 +13626,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // (Run as compute: what one export writes, stored an element at a time.)
+        let mut whole: Vec<(usize, u8, Vec<V>)> = Vec::new();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13675,14 +13647,17 @@ impl<'a> Lower<'a> {
             el.usage |= 1 << col;
             let comp = el.comp;
             if self.s.mesh_as_compute {
-                // The record holds every output's four dwords, raw bits.
-                let out = if primitive {
-                    MESH_PRIMITIVES
-                } else {
-                    MESH_VERTICES
-                };
-                let slot = self.mesh_thread();
-                self.mesh_out_store_at(out, slot, id as u32 * 4 + u32::from(col), &[x]);
+                // The buffer holds every output's columns, raw bits.
+                match whole.last_mut() {
+                    Some((i, from, vals))
+                        if super::mesh_vs::mesh_by_element()
+                            && *i == id
+                            && usize::from(*from) + vals.len() == usize::from(col) =>
+                    {
+                        vals.push(x);
+                    }
+                    _ => whole.push((id, col, vec![x])),
+                }
                 continue;
             }
             let (suffix, x) = match comp {
@@ -13714,6 +13689,11 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        for (id, col, vals) in whole {
+            let slot = self.mesh_thread();
+            let out = if primitive { MESH_PRIMITIVES } else { MESH_VERTICES };
+            self.mesh_element_store(out, slot, id, col, &vals);
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -13892,12 +13872,13 @@ impl<'a> Lower<'a> {
                 } else if let Some((latch, header, stays_taken)) = self.counted_latch(b, taken, not_taken) {
                     // The latch's count taken here: a lane past the limit leaves by the
                     // loop's own exit, not by a return from inside the loop ([`limit_exit`]).
-                    let (next, over) = self.latch_count(header);
+                    let (next, over) = self.latch_count(latch, header);
                     self.latch_next.insert(latch, next);
                     if stays_taken {
                         let limit = self.s.m.i32(self.iteration_limit());
                         let ok = self.s.m.cmp(self.cur, pred::IULT, next, limit);
                         self.s.m.tag(ok, Tag::Counter);
+                        let ok = self.nest_limit(latch, header, ok, pred::IULT);
                         self.s.m.bin(self.cur, Bin::And, cond, ok)
                     } else {
                         self.s.m.bin(self.cur, Bin::Or, cond, over)
@@ -13975,7 +13956,7 @@ impl<'a> Lower<'a> {
             .push((next, c));
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
-        over
+        self.nest_limit(self.cur_ir, to, over, p)
     }
 
     /// The iterations a loop of this stage may run per entry ([`LOOP_LIMIT`],
@@ -14012,7 +13993,7 @@ impl<'a> Lower<'a> {
     /// The iteration count of loop header `header` one up, in the current block, and whether it
     /// is at or past the limit ([`Self::count_iteration`] without the incoming edge, which the
     /// latch adds).
-    fn latch_count(&mut self, header: usize) -> (V, V) {
+    fn latch_count(&mut self, latch: usize, header: usize) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&header];
         let one = self.s.m.i32(1);
@@ -14022,7 +14003,7 @@ impl<'a> Lower<'a> {
         let limit = self.s.m.i32(self.iteration_limit());
         let over = self.s.m.cmp(c, pred::IUGE, next, limit);
         self.s.m.tag(over, Tag::Counter);
-        (next, over)
+        (next, self.nest_limit(latch, header, over, pred::IUGE))
     }
 
     fn abort_block(&mut self) -> usize {
@@ -14198,6 +14179,7 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        self.fill_nest();
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }

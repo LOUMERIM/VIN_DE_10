@@ -56,6 +56,190 @@ As ferramentas do Claude rodam numa sandbox: o que ele grava fora das pastas da 
 procura lá primeiro), cópia do `msvc-env.ps1` em `.local\`, e cada rodada grava `console.txt` ao lado
 do `memwatch.csv` (a pasta de rodadas fica em `D:\`, gravada pelo processo do usuário e legível pelo Claude).
 
+**D-084 (2026-12-23). Os buffers das cópias são guardados, e as vistas do heap olhadas de novo a cada 64 quadros**
+(`VICTORY_KEEP_COPY_BUFFERS=1`, `crates/victory-gpu/src/host/lent.rs`; `VICTORY_HEAP_ROUND=64`). A 20 fps o limite deixou de ser a
+placa: com o mundo a 422x237 o quadro leva o mesmo (`tiny-k`), e metade da corrente do quadro passa pelas seis threads que
+traduzem as listas. Elas paravam 26–31 ms por quadro, somadas, fazendo ~5 buffers pequenos para cópias de texturas, cada um 4–7 ms
+dentro do sistema: guardados, a mediana cai 1,58 ms (±0,21) e a média 0,79 (±0,18). O buffer só volta a ser usado quando nada
+mais o segura. A segunda chave: 99,7 % ou mais dos olhares sem escrita acham o mesmo (`born74-k`); os lugares que não mostram nada
+continuam a ser olhados a cada 16. −0,99 ms (±0,21). Descartados no mesmo dia: a passada do heap guardada nas próprias threads
+(`VICTORY_HEAP_PASS_WIDE`, +0,01), a lista que a traz acima da prioridade normal (`VICTORY_HEAP_LIST_ABOVE`, +0,04) e as ajudantes das
+vistas também (`VICTORY_HELPERS_ABOVE=2`, +0,43). Ficam no código, desligados.
+
+**D-085 (2026-12-23). As vistas de buffer que começam fora de 16 bytes deixam de ser nulas** (`VICTORY_MOVED_BEHIND`, ligada;
+`=0`: como antes). O D3D12 não faz vista crua que comece entre dois múltiplos de 16; o fork a faz no múltiplo anterior e anda com o
+endereço dentro do descritor (`move_raw`). Isso não acontecia aqui em nenhuma das ~530–760 por quadro, por duas causas: as vistas
+das listas são feitas num heap da própria thread que a checagem não reconhecia (em qualquer placa AMD), e na Polaris o slot de um
+heap que só a CPU vê guarda um ponteiro para o descritor. Os shaders liam zeros nelas. Agora 0,0 nulas por quadro (`ab82-k`), sem
+custo que se meça (+0,20 ms, ±0,33, em `ab79-k`, onde só valia para as outras vistas). É correção de imagem, não fps.
+Tentadas na mesma madrugada e retiradas: descritores guardados de uma lista para outra, 256 blocos por pergunta ao Windows,
+`mi_malloc` sem alinhamento, páginas do heap do título sem guarda (**+4,4 ms**) e registros pedidos antes da vez.
+
+**D-105 (2026-12-28). A meta passa a ser 20 quadros reais estáveis e 30 na tela pela geração de quadros, com folga.** Pedido do usuário: "Esquece os 30
+reais agora, vamos manter os 20 estáveis pra fechar os 30 com FG com folga (extremamente estável)". Consequências: não se abre frente nova só para subir a
+média; o trabalho vai para os quadros reais de mais de 200 ms (o ritmo gera até 6 imagens entre dois quadros reais, `mvfg::MOST`; acima disso a tela para), as pausas, as quedas do título (S44) e a
+imagem dos quadros gerados. A geração só entra no perfil low depois de passadas longas sem defeito.
+
+**D-106 (2026-12-29). `VICTORY_LATE_MARKS=1` no perfil low.** O que o título grava por fora da guarda (cópias e escritas dele) é anotado do aviso adiantado
+até o pouso, e os bytes atrasados da placa não passam mais por cima. Sem ela, 21 defeitos em 515 s parado na cela (cabelo da Lúcia, polígonos do tamanho da
+sala por um quadro); com ela, nenhum em 1.030 s (`mark1-k`, `mark2-k`, `mark3-k`). Quadros iguais na cela (17,9 e 18,0). Descartado: tirar o aviso adiantado
+(`tell0-k`), que também acaba com o defeito mas custa 2 a 3,4 quadros na cela e 0,2 a 0,9 na loja. A proteção tinha saído em 24/12 porque o defeito olhado
+naquele dia tinha outra causa: ver a lição de 28/12.
+
+**D-107 (2026-12-29). `VICTORY_UNDER_BESIDE` tirada do código.** Juntar as cópias pequenas em paralelo custa +0,73 ms (±0,59) na loja: quase todo o trabalho está numa
+cópia só. E ali quem segura o quadro é a placa (S54), não a thread que envia.
+
+**D-108 (2026-12-30). As trocas na leitura e no mapeamento para a chegada à loja ficam desligadas.** Medidas em passadas pareadas de dia, regra escrita antes:
+`VICTORY_DSTORAGE_JOIN` com `OLDEST` e `LAND_EACH` (`ord1-k` a `ord3-k`), `VICTORY_MAP_GROUP=16` (`pag1-k` a `pag4-k`): os segundos abaixo de 10 fps não mudam (18 a 28 nos dois
+lados). `VICTORY_DSTORAGE_SHIELD=1` não ajuda no ensaio. `VICTORY_MAP_SAME` saiu do código. `VICTORY_INFLATE=libdeflate` gasta 17 % menos processador na descompactação e dá
+os mesmos bytes; fica desligada até ter passadas no jogo. Os medidores `VICTORY_MAP_PHASES` e `VICTORY_DSTORAGE_PHASES` ficam, desligados.
+
+**D-110 (2026-12-30). `VICTORY_DSTORAGE_PLAY=4` fica desligado.** Baixa os segundos lentos da chegada (7,1 contra 8,9 % em `rdc1-k` a `rdc4-k`), mas
+espalha pausas de 0,6 s pela partida: vãos sem quadro gerado fora da chegada 3 a 14 por passada contra 0 a 3 com os 12 leitores (11 passadas). O alvo é
+30 na tela sem parar (D-105).
+
+**D-111 (2026-12-30). Os quadros gerados respeitam as faixas pretas do jogo e só deixam sombra parada perto de algo parado.** Faixas: as linhas abertas de cada quadro
+saem das marcas que o próprio jogo põe na profundidade (`VICTORY_MVFG_OFF=nobars` desliga). Sombra (S62): só vale numa área igual nos dois quadros, pelo movimento
+do quadro novo, a até 130 pontos de algo que fica parado na tela; a busca é um passe por blocos (+0,05 ms por quadro do jogo). `noshade` desliga a regra inteira.
+O que uma coisa que vira esconde de si mesma no quadro novo vem do quadro anterior (S63, +0,13 ms; `nowide` desliga).
+
+**D-109 (2026-12-30). Fonte de terceiros em C entra só em `third-party/`, uma pasta por projeto, com a licença ao lado** (`docs/asset-policy.md`, lista em `xtask/src/policy.rs`).
+A regra dos arquivos do jogo não muda: fora dessa pasta nada foi aberto.
+
+**D-104 (2026-12-28; provável, 4 sumiços contra 0 em duas passadas de cada). Uma vaga que esperava só sai da conta depois de copiada** (`Later::show`, já na
+`7888251d3`). Antes saía antes da cópia: outra thread via a conta em zero, escrevia a vaga na hora, e a cópia atrasada punha por cima o que ela mostrava
+antes. É a causa provável da sala que some por um quadro (S38). Teste: `a_slot_written_while_others_are_shown_stays_as_written`. Volta a ser aberta se uma
+passada da versão nova mostrar a sala sumindo. `VICTORY_KEEP_ALIKE` fica desligada: nenhum defeito foi ligado ao que ela muda.
+
+**D-103 (2026-12-28; mecanismo medido, nenhum defeito visível ligado a ele). Uma página do jogo que some por um instante é lida de novo, em vez de
+virar zeros** (`VICTORY_READ_AGAIN`, ligada; `0`: zeros, como antes). Para mudar uma página, o `xmem` tira a vista inteira do mapa e a repõe; quem
+copiava naquele instante recebia zeros (69 cópias em 25 min na `al4-k`). Agora `host/away.rs` espera a mudança terminar (até 30 ms), mas só se a página
+existia antes dela (`watch::went`): página nova ou buraco de verdade não espera. Com ele: 0 a 2 linhas por passada. Descartado: esperar por
+qualquer página ausente (até 70 ms por quadro na carga).
+
+**D-102 (2026-12-28; provada no jogo). A vaga feita de uma vista nula do jogo é olhada de novo no envio** (`VICTORY_SLOTS_NULL`, ligada; `0`: fica
+nula, só conta). O jogo põe vistas nulas nas vagas de uma tabela e as troca pelo que valem depois, de outra thread; nós traduzimos a lista no meio. Em
+~5% dos quadros havia vagas assim, quase todas do bloco de 2.044 bytes da vista (câmera e sol): **era a causa do sol vermelho por um quadro**. A revisão
+no envio já existia (`VICTORY_SLOTS_AT_SUBMIT`), mas só para constantes e vagas sem registro. Textura que chega assim também é feita, se for das que a placa
+desenha e a lista não a usa de outro jeito. `al4-k`: 5 vezes vazia em 25 min; `al6-k`, com o conserto: 0 em 25 min.
+
+**D-101 (2026-12-28; causa provada no quadro gravado, conserto ainda por provar no jogo). O cálculo do cabelo lê o estado de uma cópia tirada no
+começo da etapa** (`VICTORY_EARLIER`, ligado por padrão; `=0`: como antes; `crates/victory-shader/src/emit/lower/earlier.rs`, `crates/victory-gpu/src/earlier.rs`).
+O jogo guarda o cabelo de todos num buffer só, muda os trechos de lugar a cada quadro e roda o cálculo uma vez por personagem sem barreira
+entre as vezes: um grava em cima do trecho do quadro anterior que outro ainda vai ler (S51). Só os dois programas que leem o trecho anterior
+mudam (de 1.099 do quadro gravado). Custo: 8 MB na placa e uma cópia deles por quadro. Descartado: uma barreira entre as 48 vezes (a leitura do
+trecho velho continuaria errada, porque quem gravou antes já passou por cima, e a placa ficaria ociosa 48 vezes).
+**Adendo (28/12, 18:55):** no jogo não muda nada (7 estouros com, 7 sem). Fica ligado por ora, porque a corrida existe; a causa do que se vê é outra (S51).
+
+**D-100 (2026-12-28). O perfil low usa blocos de textura** (`VICTORY_TEXTURE_POOL=1`, `VICTORY_POOL_SMALL=1`) **e o lado de CPU dos buffers em
+memória comum** (`VICTORY_BUFFER_PLAIN=1`). Troca a parte da D-019 que deixava as texturas fora dos blocos. Motivos: é o ajuste em que a trava da placa foi
+provada resolvida (120 min em três rodadas); sem os blocos a prova ainda não existe e só pode ser feita com alguém para reiniciar o PC. Na chegada
+ao escritório, 14,2 fps reais em vez de 5,7 (`pool2-k`), e 5,1 GB de memória dividida com a placa em vez de 7,1 (`pool3-k`). Custo: ~780 MB a mais na placa, que a geração
+de quadros vai disputar depois. Descartado: esperar a prova do ajuste antigo para só então trocar a versão que o usuário joga.
+
+**D-099 (2026-12-28; causa provada, conserto ainda em contagem). O que a própria placa comprime começa zerado, mesmo que a textura já tenha
+sido enviada** (`VICTORY_CARD_COMPRESSED`, ligada por padrão; `=0`: como antes). O jogo pinta tatuagem, estampa e emblema num canto de uma
+textura, comprime na placa e copia para a textura do personagem; o processador nunca escreve aquela memória, onde ficam os bytes da dona
+anterior. Já zerávamos o resto na primeira cópia, mas não quando a passada das texturas por índice tinha enviado a textura antes, o que
+depende do instante: daí o antebraço do guarda colorido em 3 rodadas de 6 (S46). Um envio atrasado de outra lista também deixa de passar por
+cima. Na `cold1-k`, 32 das 64 texturas registradas tinham sido enviadas antes, todas com bytes velhos. Junto: a conferência das texturas de
+origem antes da pintura conhece os 8 programas (eram 4; o jogo usa 2 dos que faltavam). Descartado: zerar sempre, em qualquer cópia (textura
+que o processador escreveu e a placa só completa perderia o conteúdo).
+
+**D-098 (2026-12-28; provada com o cache vazio). Os passes de tela não esperam a vez dos programas demorados, e são os primeiros a ficar prontos
+na carga** (`crates/victory-gpu/src/pipeline/make.rs`). Com `VICTORY_PIPELINE_LOW_MEMORY=1` (perfil low) só 2 programas demorados são feitos por
+vez, e a regra valia também para os 2 trabalhadores que existem só para esses passes. Na primeira rodada depois de uma versão nova, a tabela de
+luz que o jogo desenha uma vez só (`PS_IntegrateEnvBRDF`) esperou os 10 s e foi descartada: cena preta até o fim (S49, `fac1-k`). Atingiria
+todo mundo que trocasse de versão. Os cálculos que terminam a pintura do personagem (`CS_CompressBC*`, `CS_Decoration*`) entram na mesma fila,
+porque também rodam uma vez só. Custo: até 2 programas demorados a mais ao mesmo tempo. Provado na `cold1-k`.
+
+**D-097 (2026-12-28; provada no jogo). O reaproveitamento do registrador da primeira metade da interpolação não conta como leitura dela**
+(`crates/victory-shader/src/io.rs`, `Partial`; versão 7 do tradutor). Sem baricêntricas, uma entrada lida pela metade precisa virar constante no
+triângulo; o tradutor via uma leitura onde havia só o registrador usado de novo, e 105 dos 1.099 programas do quadro gravado saíam em facetas
+(S47). A regra só diz "não é leitura" quando a máscara da leitura cabe na da escrita; o que não se sabe conta como leitura. Provado na `fac2-k`:
+a cortina da cela está lisa. Custo: a primeira rodada refaz o cache da placa.
+
+**D-096 (2026-12-27; provada em 28/12 com os blocos de textura ligados). Cada vaga do jogo que as listas de um envio leem no lugar é acertada antes de o envio ir para a placa**
+(`VICTORY_SLOTS_DUE`, ligada por padrão; `=0`: como antes; depende de `VICTORY_SLOTS_AT_SUBMIT`). Com o aviso adiantado (D-072) a vaga
+regravada espera o pouso do quadro avisado, mas só o que o jogo envia **depois** do aviso espera junto: um envio de antes dele podia rodar com
+a vaga ainda mostrando o buffer anterior. Também acerta a vaga que mudou de buffer entre a gravação e o envio. Texturas e vistas em que shaders
+escrevem que mudaram ficam como estão, só contadas. Medido na `due1-k` (next185, 40 min, 37.490 quadros): 45.369 vagas do primeiro tipo e
+5.609 do segundo, e o medidor (`VICTORY_LOOK_AT`) não achou mais leitura errada; antes (`lok1-k`) achou 7 em 16.392 quadros. Mais 80 min
+sem medidor nenhum (`lim2-k`, `lim3-k`, next186, 28/12): 0 travas, com as duas proteções ligadas. Falta: o ajuste do `play.ps1` (sem os blocos
+de textura).
+
+**D-095 (2026-12-27; provada em 28/12 com os blocos de textura ligados). Laço dentro de laço tem um orçamento de voltas por linha de execução** (`VICTORY_NEST_LIMIT`, ligada por
+padrão; `=0`: como antes): 16.384 em cálculo, 4.096 no pixel, 8.192 em vértice e malha (os dois últimos eram 1.024 e 2.048 até a next185).
+O limite por laço (`LOOP_LIMIT`) não segura laços aninhados, porque o de dentro recomeça a cada volta do de fora. O programa em que a placa
+parava na S42 (pirâmide de profundidade do corte pela CPU) tira os limites dos laços de dois buffers pequenos; lendo zeros, não acabava
+nunca. É a rede de segurança: a causa da leitura errada é tratada na D-096. 317 dos 1.099 programas do quadro gravado mudam com ela. Provado em 28/12: a
+imagem do quadro gravado é a mesma com e sem ela (diferença igual à de duas voltas da mesma versão, ~81 dB), e 120 min de jogo sem travar com ela e a D-096.
+
+**D-094 (2026-12-26). O que o jogo grava nos heaps de descritores depois do aviso adiantado só aparece quando a placa acaba o quadro
+avisado** (`VICTORY_SLOTS_LATER`, ligada por padrão e no `play.ps1`; nunca em 0 com `VICTORY_TELL_AHEAD=1`). Avisado um quadro antes, o jogo
+dá as vagas de novo, e os shaders que ainda rodam acham o descritor de um buffer onde havia o de uma textura (~3.300 vagas por quadro). É a causa
+principal da trava da placa (S42) desde 24/12. Com o provocador: 11 travas em 11 passagens sem ela, 1 em 9 com ela (`pro4-k`, next177), 0 em 12
+sem o aviso; na next178, 40 min limpos (`lpr1-k`). Com ela o aviso ainda ganha 1,63 ms por quadro na mediana (±0,21) e 3,47 ms na média
+(±0,26) (`abt1-k`), menos que os 7 a 10 ms medidos em 23/12 noutra cena. O que ainda passava está na SUSPEITAS, 26/12, a partir das 19:37.
+**Correção de 27/12 18:37:** "causa principal" vale para a trava provocada. Em jogo normal, com ela ligada, a placa ainda travou 2 vezes em ~107 min
+(`pcb1-k`, `pca2-k`, next179), sempre no envio de 10 listas do começo do quadro, onde também parou a `cs8-k`, sem aviso adiantado: outra causa, aberta.
+
+**D-093 (2026-12-24). `VICTORY_MESH_BY_ELEMENT` fica ligada** (os programas de malha rodados como cálculo escrevem os cantos um elemento
+depois do outro; `=0`: como antes). A imagem é a mesma (`by2-k` contra `by3-k`) e o tempo de malha na placa caiu de 22,57 para 19,23 ms, mas
+o fps na cela e no corredor não mudou. Um par na loja deu 0,9 a 2,9 ms a menos; falta repetir com a placa boa.
+
+**D-092 (2026-12-24). O que devolvemos à memória do jogo por um endereço não sobe por cima do que os shaders escreveram depois em
+outro endereço da mesma página** (S38, loja; `VICTORY_REUSED_PAGES`, ligada por padrão; `=0`: como antes). O jogo reaproveita memória
+dentro do quadro: a mesma página física aparece em vários endereços. O resultado de um shader devolvido num deles contava como escrita
+nova em todos, e a cópia dos cantos dos personagens recebia uma lista de blocos da tela por cima do que a placa tinha acabado de
+calcular: a pessoa se esticava pela tela por um quadro. Agora cada palavra devolvida fica anotada com o número do envio, e a busca da
+outra cópia deixa de fora as que são mais velhas do que a última escrita dos shaders nela. Vale só com `COPY_RECORDS=1`. Prova:
+`skn5-k` contra `skn4-k` (SUSPEITAS, 24/12 09:27). Descartado: decidir na devolução (ela pode cair no meio de um envio, e a busca
+adiantada anda em outra thread) e deixar de marcar as outras vistas (a CPU do jogo e envios posteriores precisam delas).
+Limite aceito: se o jogo gravar direto, sem `memcpy`, exatamente o valor que já estava lá, essa palavra fica de fora.
+
+**D-091 (2026-12-24). `VICTORY_SLOTS_AT_SUBMIT` fica ligada, e `VICTORY_COPY_RECORDS=1` entra no `play.ps1`.** Medidas por A/B andando
+pela história (`ab151-k`, 262 fases, quadro mediano de 65,1 ms): +0,52 e +0,71 ms (±0,27). A primeira quase nunca acha o que refazer, mas
+sem ela um desenho mostra as constantes de outro objeto quando o jogo as troca entre a gravação e o envio (há teste). A segunda é parte do
+conserto dos personagens que estouravam (D-092). Os cinco consertos de imagem de 23 e 24/12 custam juntos perto de 1,7 ms.
+
+**D-090 (2026-12-24). Uma vista de buffer regravada num slot que listas ainda vão ler é feita na hora** (S38, cela;
+`VICTORY_READ_AT_ONCE` e `VICTORY_SAME_VIEW`, ligadas por padrão; `=0`: como antes). O jogo regrava o mesmo descritor numa tabela
+dividida por todos os desenhos, e o slot ficava nulo até o próximo desenho: listas já gravadas liam zeros e parte da cena sumia por um
+quadro. Prova: 0 quadros ruins em 1.322 (`rao1-k`, `sv2-k`) contra 19 em 624 (`viw2-k`).
+
+**D-089 (2026-12-23). Um objeto cujos grupos não cabem na fatia dele desenha os que cabem, e a fatia maior é lembrada de uma rodada
+para a outra** (S39; `VICTORY_MESH_BIG_KEPT`, ligada por padrão; `=0`: esquece). Sem mesh shader na placa, cada programa de malha roda
+como compute e escreve os triângulos numa fatia de memória. Só a placa sabe quantos grupos ele terá: quando passavam da fatia, ele não
+desenhava **nada** até a CPU ler a conta de volta e dobrar a fatia, uns quadros depois. Agora os grupos que cabem são desenhados, e os
+programas que precisam de fatia maior ficam escritos ao lado dos pipelines compilados (`mesh-rooms.txt`). Prova: `grp1-k`, primeira rodada
+com isso, 13 avisos de 9 programas; `grp2-k`, a segunda, nenhum, com os 9 já conhecidos no começo. Descartado: fatias grandes para todos,
+que gastariam até 256 MB da placa por grupo de desenhos.
+
+**D-088 (2026-12-23). Na memória que o título dá de novo a cada quadro, o bloco de 64 KiB em que ele gravou depois do aviso é
+dele, inteiro** (`VICTORY_LATE_BLOCK=1`, no perfil low). Avisado um quadro antes (D-072), ele reaproveita blocos em que os bytes da
+placa ainda não chegaram. Onde grava o mesmo valor que já estava lá (os zeros e uns de uma matriz), nada mostra que gravou, e os
+bytes atrasados entravam por cima: o mundo visto pela janela da cela virava polígonos de cores de lixo por um quadro. Agora, se a
+guarda do bloco diz que ele gravou ali, nada da placa entra nele e a placa recebe de novo os bytes do título. Piscadas na cela:
+0,5 % dos quadros (4 em 875, um só de polígono de lixo) contra 1,6 a 4,9 % em sete rodadas sem ela. Vale só para cópias acima de
+16 MB, e só com `WC_NO_BACK=1`: com `=0` o que a placa escreveu no bloco se perde e o cabelo explode (`wcb1-k`). Em dez rodadas,
+5 quadros com polígono de lixo em ~8.000. Desligar o aviso também tira o defeito, mas custa 7–10 ms por quadro. Sem custo que se meça: mediana −0,01 ms (±0,23), 266
+fases andando (`abflb-k`, 40 min sem queda). Repetida (`fllb2-k`): 1 piscada em 431 quadros, do rosto.
+
+**D-087 (2026-12-23). A textura antiga fica na tela até a nova chegar, também com a placa cheia** (`VICTORY_KEEP_FULL`, ligada por
+padrão; `=0`: como antes). O título muda uma textura de lugar gravando a nova no mesmo slot. A antiga só continuava à mostra se
+houvesse folga na placa (condição do `81ebb7bdc`, do beloooo), e na história quase nunca há (6,2–6,4 GB em uso): de 57.043 slots
+trocados em 11 min, 4.299 seguiram com ela; os outros ficavam pretos até o upload. Uma textura nova que não acha lugar também não
+apaga mais a que estava no slot. Custo: mediana +0,17 ms (±0,23), dentro do ruído (`abflb-k`). O rosto da Lúcia na lanchonete, preto na maioria dos quadros, aparece inteiro (`story86-k`).
+
+**D-086 (2026-12-23). Das tabelas feitas para um desenho, só os slots que o shader lê** (`VICTORY_NAMED_SLOTS=1`, no perfil low).
+Uma tabela com constantes é refeita para cada desenho, e todos os slots dela eram feitos, porque um shader pode calcular a posição.
+Agora uma thread segue o código original de cada shader uma vez, quando um desenho o usa pela primeira vez (`table_reads`, em
+`crates/victory-shader/src/resource.rs`; nada muda no cache de shaders), e diz quais posições ele lê; a tabela lida em posição
+calculada continua inteira (1.093 de 3.559), e nenhum dos 1.871 shaders da cela deixou de ser seguido. Quando outro shader usa a
+mesma tabela, os slots que faltam são feitos então. Mediana −0,44 ms por quadro (±0,16), média −0,31 (±0,17), 102 fases
+(`ab84-k`); a mesma rodada dá a D-085 em −0,18 (±0,16): sem custo.
+
 **D-083 (2026-12-22). A thread de envio: ajudantes acima da prioridade normal, uma passada em vez de três, e só as texturas
 escritas conferidas de novo** (`VICTORY_HELPERS_ABOVE=1`, `VICTORY_PLAN_UNION=1`, `VICTORY_TEXTURES_KEPT=1` no perfil low; a tecla
 F3 seguida por uma thread própria e `send_copied` só nas cópias que têm os bytes, em todos os perfis). A CPU está cheia: uma

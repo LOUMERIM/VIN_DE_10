@@ -129,11 +129,14 @@ pub use mesh_vs::{mesh_vs_on, mesh_vs_takes};
 pub use lower::{host_settings, limit_exit, set_host_barycentrics, set_host_max_wave, set_host_min_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_COMPUTE_SPACES, MESH_OUT_SPACE,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    EARLIER_BYTES, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_COMPUTE_SPACES, MESH_OUT_SPACE,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_EARLIER, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, HALVES_HANDLES, PAIRS_REFUSED, USER_DISPATCH_PAIRS_X, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+pub use lower::earlier::{on as earlier_on, reads_earlier};
+pub use lower::nest::{may_nest, on as nest_limit};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -471,10 +474,13 @@ pub struct UserData {
 /// samplers and root views as any translated shader, and three raw UAVs in
 /// [`MESH_OUT_SPACE`]. Group `g` writes:
 ///
-/// * `u0`, vertices: vertex `v` at record `g * max_vertices + v`, each record
-///   [`vertex_dwords`](Self::vertex_dwords) dwords: four per element of the
-///   mesh program's output signature, in signature order, the raw bits it
-///   exports (32-bit floats or integers as the element declares).
+/// * `u0`, vertices: `max_vertices * vertex_dwords` dwords a group
+///   ([`vertex_dwords`](Self::vertex_dwords)), in which the elements of the
+///   mesh program's output signature lie one after the other, in signature
+///   order: of each, all the group's vertices, as many dwords as it has
+///   columns, the raw bits the program exports (32-bit floats or integers as
+///   the element declares). With `VICTORY_MESH_BY_ELEMENT=0` a vertex after
+///   the other, four dwords an element.
 /// * `u1`, triangles: primitive `p` at record `g * max_primitives + p`,
 ///   three 32-bit indices into `u0`'s records (the group's first vertex
 ///   added). Triangles no lane exports, or exports culled, are `0, 0, 0`
@@ -488,7 +494,7 @@ pub struct MeshLayout {
     pub threads: u32,
     pub max_vertices: u32,
     pub max_primitives: u32,
-    /// Dwords per vertex record in `u0`.
+    /// Dwords a vertex takes in `u0`.
     pub vertex_dwords: u32,
     /// Dwords per primitive record in `u2` (0: none).
     pub primitive_dwords: u32,
@@ -587,7 +593,7 @@ pub fn emit_mesh_as_compute(
         threads: ms.threads,
         max_vertices: ms.max_vertices,
         max_primitives: ms.max_primitives,
-        vertex_dwords: 4 * outputs.len() as u32,
+        vertex_dwords: mesh_vs::vertex_dwords(&outputs),
         primitive_dwords: 4 * prims.len() as u32,
     };
     let mut fallback = MeshFallback {
@@ -675,6 +681,7 @@ fn fallback_vertex_shader(
         dxil: mesh_vs::vertex_shader(
             outputs,
             prims,
+            layout.max_vertices,
             layout.vertex_dwords,
             layout.primitive_dwords,
         ),
@@ -694,6 +701,10 @@ fn fallback_vertex_shader(
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::earlier::told(container, || translate_tries(container))
+}
+
+fn translate_tries(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

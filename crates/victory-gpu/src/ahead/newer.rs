@@ -297,6 +297,108 @@ pub(crate) fn keep_all(at: usize, title: &[u8], held: &mut [u8], now: &[u8]) {
     }
 }
 
+/// Whether a block of 64 KiB of the title's frame memory it wrote in since is
+/// its own, whole (`VICTORY_LATE_BLOCK=1`, off by default, on in the low
+/// profile): [`block_stays`]. Told early, the title gives out anew blocks the
+/// card's bytes have not come to yet. Where it writes there what was there
+/// before (the zeros and ones of a matrix), nothing shows that it wrote: the
+/// card's bytes went over it, and the world seen through a cell's window was
+/// garbage for a frame, in 1.6 to 4.9 frames of a hundred; with this in 1 of
+/// 875 (2026-12-23).
+pub(crate) fn by_whole_block() -> bool {
+    crate::asked!("VICTORY_LATE_BLOCK")
+}
+
+/// Whether the title's writes since it was told say which blocks are its own
+/// too (`VICTORY_LATE_MARKS=1`, off by default), not only that a block is open:
+/// what its copies put in beside the guard leaves it as it was
+/// ([`crate::watch::since`]).
+pub(crate) fn by_marks() -> bool {
+    #[cfg(test)]
+    if MARKS_IN_TEST.get() {
+        return true;
+    }
+    crate::asked!("VICTORY_LATE_MARKS")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`by_marks`], for what this thread does.
+    pub(crate) static MARKS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the last frame line: pieces that came late for blocks only the marks
+/// tell the title wrote in; the same in copies too small for the block to be
+/// the title's whole ([`crate::ahead::hold::small`]), which go in as before; for blocks an
+/// asking found written since, of which it is not known when (diagnostics).
+pub(crate) static MARKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the last frame line, of pieces that came late for frame memory:
+/// all; in blocks the title wrote in since; of those, with nothing in them
+/// that shows it; dwords the title has as they were before the card's work;
+/// dwords it wrote.
+static BLOCKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A piece of the card's came late for frame memory: `touched` if the title
+/// wrote in its block since. Then nothing of it is to be put, and the runs
+/// (offsets) of what the card is to get again as it was before are returned:
+/// all it wrote there.
+///
+/// # Safety
+/// As [`keep`]'s, for each part.
+pub(crate) unsafe fn block_stays(
+    title: usize,
+    now: *const u8,
+    held: *const u8,
+    parts: &[(usize, usize)],
+    touched: bool,
+) -> Option<Vec<(usize, usize)>> {
+    BLOCKS[0].fetch_add(1, Relaxed);
+    if !touched {
+        return None;
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let (mut same, mut wrote) = (0, 0);
+    for &(a, b) in parts {
+        for (from, to) in pages(title + a, b - a).map(|(from, to)| (a + from, a + to)) {
+            let mut is = [0u8; PAGE];
+            // SAFETY: the caller's; what cannot be read is said so.
+            let (there, now, held) = unsafe {
+                (
+                    crate::safecopy::copy(is.as_mut_ptr(), (title + from) as *const u8, to - from),
+                    std::slice::from_raw_parts(now.add(from), to - from),
+                    std::slice::from_raw_parts(held.add(from), to - from),
+                )
+            };
+            let is = if there { &is[..to - from] } else { held };
+            let mut at = 0;
+            while at < to - from {
+                // (Dwords of title memory; what a part has of one at its ends.)
+                let next = ((title + from + at) / 4 * 4 + 4 - (title + from)).min(to - from);
+                if now[at..next] != held[at..next] {
+                    if is[at..next] == held[at..next] {
+                        same += 1;
+                    } else if is[at..next] != now[at..next] {
+                        wrote += 1;
+                    }
+                    match runs.last_mut() {
+                        Some(last) if last.1 == from + at => last.1 = from + next,
+                        _ => runs.push((from + at, from + next)),
+                    }
+                }
+                at = next;
+            }
+        }
+    }
+    if !runs.is_empty() {
+        BLOCKS[1].fetch_add(1, Relaxed);
+        BLOCKS[2].fetch_add(u64::from(wrote == 0), Relaxed);
+        BLOCKS[3].fetch_add(same, Relaxed);
+        BLOCKS[4].fetch_add(wrote, Relaxed);
+    }
+    Some(runs)
+}
+
 /// For the frame-rate line.
 #[cfg(feature = "diagnostics")]
 pub(super) fn log(frames: f64) {
@@ -305,6 +407,22 @@ pub(super) fn log(frames: f64) {
         tracing::info!(
             "per frame, runs the title wrote in copies in the PC's memory that the frame it was told of early went over, given \
              back: {n:.2}, {bytes:.0} bytes"
+        );
+    }
+    let [all, touched, unseen, same, wrote] = [0, 1, 2, 3, 4].map(|i| BLOCKS[i].swap(0, Relaxed) as f64 / frames.max(1e-9));
+    if all > 0.0 {
+        tracing::info!(
+            "per frame, pieces of the card's that came late for frame memory: {all:.1}; in blocks the title wrote in since \
+             (VICTORY_LATE_BLOCK): {touched:.1}, {unseen:.1} of them with nothing that shows it; dwords there as before the card's \
+             work {same:.0}, written by the title {wrote:.0}"
+        );
+    }
+    let [marked, small, unsure] = [0, 1, 2].map(|i| MARKED[i].swap(0, Relaxed) as f64 / frames.max(1e-9));
+    if marked + small + unsure > 0.0 {
+        tracing::info!(
+            "per frame, pieces that came late for blocks whose guard does not tell that the title wrote there since \
+             (VICTORY_LATE_MARKS): {marked:.2}; in smaller copies, put in all the same: {small:.2}; for blocks found written \
+             since and guarded again, when they were is not known: {unsure:.2}"
         );
     }
     let between = BETWEEN.swap(0, Relaxed) as f64 / frames.max(1e-9);
@@ -335,6 +453,25 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A piece that came late for a block the title wrote in since: nothing
+    /// of it is put, and the card gets back all it wrote there.
+    #[test]
+    fn a_block_it_wrote_in_is_its_own_whole() {
+        let held = vec![1u8; 2 * PAGE];
+        let mut now = held.clone();
+        now[0x100..0x200].fill(2);
+        now[0x1000..0x1010].fill(3);
+        // One word is the title's; the rest it left, or wrote the same.
+        let mut title = held.clone();
+        title[0x100..0x104].fill(9);
+        let parts = [(0, 0x180), (0x180, 2 * PAGE)];
+        let at = title.as_ptr() as usize;
+        // SAFETY: the parts lie inside the three buffers.
+        let stays = |touched| unsafe { block_stays(at, now.as_ptr(), held.as_ptr(), &parts, touched) };
+        assert_eq!(stays(false), None);
+        assert_eq!(stays(true), Some(vec![(0x100, 0x200), (0x1000, 0x1010)]));
+    }
 
     #[test]
     fn what_the_title_wrote_since_stays() {

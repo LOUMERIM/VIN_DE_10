@@ -314,10 +314,17 @@ pub struct Images {
 impl Player {
     /// Runs the frame once as the options say (`until` ends it early) and
     /// saves what textures hold, with their least, mean and greatest values.
+    /// With no loop the frame does not run: what the capture put there.
     pub fn images(&mut self, o: &Options, images: &Images, say: &mut dyn FnMut(String)) -> Result<()> {
-        let mut made = self.prepare(o)?;
-        self.once(o, &mut made)?;
-        drop(made);
+        if o.loops > 0 {
+            let mut made = self.prepare(o)?;
+            self.once(o, &mut made)?;
+            drop(made);
+        }
+        self.notes.iter().for_each(|n| say(n.clone()));
+        if let Some(q) = &self.info {
+            super::debug_messages(q).into_iter().for_each(&mut *say);
+        }
         let mut which = images.which.clone();
         if which.is_empty() {
             let texels = |r: &wire::Resource| r.desc.width * u64::from(r.desc.height) * u64::from(r.desc.depth);

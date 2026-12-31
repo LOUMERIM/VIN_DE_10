@@ -1,6 +1,6 @@
 # Runs the game several times in a row while nobody is at the PC: you start it, it goes on alone.
 #
-#   scripts\batch.ps1 -Exe <game_scarlett_master.exe> [-Hours 8] [-Minutes 12]
+#   scripts\batch.ps1 -Exe <game_scarlett_master.exe> [-Hours 8] [-Minutes 12] [-CardCheck <test exe>]
 #
 # Each run is scripts\play.ps1 -Profile low -MemWatch 1 with the settings of the next entry of the
 # plan (.local\batch-plan.psd1, read again before every run, so entries can be added while it runs),
@@ -30,6 +30,13 @@ param(
     # 120:Enter; every run of the evening of 12-07 stayed in the menu with it. Presses near the boot
     # ended runs elsewhere: mandy#2578.)
     [string]$Keys = '40:Enter,50:Enter,60:Enter,65:Enter,70:Enter,75:Enter,80:Down,85:Down,89:Enter,93:Enter,97:Down,101:Enter,105:Down,109:Enter,132:Enter,138:Down,143:Enter,149:Down,154:Enter',
+    # The unit tests' program of victory-gpu, by whose picture check (crates\victory-gpu\src\cardcheck.rs)
+    # the card is looked at before the first run and after each one, for a few seconds. On this PC's
+    # RX 580 the card has three times come to draw wrong pixels, in every program (2026-12-24): what
+    # such a run shows is not ours. The card is then left to rest with the screen off
+    # (scripts\card-rest.ps1, which cleared it that day) and the entry runs once more; if it still
+    # draws wrong, or does so again after that run, the batch stops.
+    [string]$CardCheck = '',
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -48,6 +55,7 @@ $until = (Get-Date).AddHours($Hours)
 $idleSince = $null
 # Entries run again in this batch because the world did not load in time.
 $again = @{}
+$shown = @()
 
 # Seconds from the start of a run to the world's load (the shared memory past 3 GB, as
 # .local\analysis\world.py has it); $null if it never came, -1 if there is no memory watch.
@@ -84,6 +92,15 @@ function Read-Plan {
 
 function Get-Done { if (Test-Path $doneFile) { @(Get-Content $doneFile | Where-Object { $_ }) } else { @() } }
 
+# A line for the run's batch.txt. Something that reads the file at that instant holds it: tried again,
+# and given up rather than ending the batch (2026-12-25: it ended there, with the card stuck and no rest).
+function Add-Note([string]$dir, [string]$line) {
+    for ($i = 0; $i -lt 10; $i++) {
+        try { Add-Content -Path (Join-Path $dir 'batch.txt') -Value $line -ErrorAction Stop; return } catch { Start-Sleep -Milliseconds 300 }
+    }
+    Write-Host "not noted in batch.txt: $line"
+}
+
 function Test-Card {
     $card = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like '*RX 580*' } | Select-Object -First 1
     if (-not $card) { return 'no RX 580 found' }
@@ -91,14 +108,42 @@ function Test-Card {
     $null
 }
 
+# What the picture check says: $null if the card draws right (or nothing was asked for), else a line.
+function Test-Pictures {
+    if (-not $CardCheck) { return $null }
+    $out = [IO.Path]::GetTempFileName()
+    $p = Start-Process -FilePath $CardCheck -ArgumentList 'the_cards_render', '--ignored', '--nocapture' `
+        -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+    if (-not $p.WaitForExit(60000)) { Stop-Process -Id $p.Id -Force -Confirm:$false; return 'the picture check of the card did not end in a minute' }
+    $line = Get-Content $out, "$out.err" | Where-Object { $_ -match '(\d+) pixels differed in all' } | Select-Object -Last 1
+    Remove-Item $out, "$out.err" -ErrorAction SilentlyContinue -Confirm:$false
+    if (-not $line) { return 'the picture check of the card gave no answer' }
+    if ($line -match '(^|\D)0 pixels differed in all') { return $null }
+    "the card draws wrong ($($line.Trim()))"
+}
+
+# The card rests with the screen off and is looked at again: $null if it draws right after that.
+function Restore-Card([string]$wrong) {
+    Write-Host ("[{0:HH:mm}] {1}: it rests with the screen off" -f (Get-Date), $wrong)
+    & (Join-Path $PSScriptRoot 'card-rest.ps1') | Out-Null
+    $still = Test-Pictures
+    if ($still) { return "$still, after a rest too: restart the PC" }
+    Write-Host ("[{0:HH:mm}] the card draws right again" -f (Get-Date))
+    $null
+}
+
+$why = if ($DryRun) { $null } else { Test-Pictures }
+if ($why) { $why = Restore-Card $why }
+if ($why) { Write-Host "batch stops before its first run: $why"; exit 1 }
 while ((Get-Date) -lt $until) {
     $why = Test-Card
     if ($why) { Write-Host "batch stops: $why"; break }
     $free = (Get-PSDrive C).Free / 1GB
     if ($free -lt 15) { Write-Host ("batch stops: C: has {0:N1} GB free (floor 15)" -f $free); break }
-    $done = Get-Done
+    $done = @(Get-Done) + $shown
     $next = Read-Plan | Where-Object { $_.Name -notin $done } | Select-Object -First 1
     if (-not $next) {
+        if ($DryRun) { break }
         if (-not $idleSince) { $idleSince = Get-Date; Write-Host "plan done; waiting for new entries in $planFile" }
         if (((Get-Date) - $idleSince).TotalMinutes -ge 60) { Write-Host 'batch stops: nothing new in the plan for an hour'; break }
         Start-Sleep -Seconds 60
@@ -109,7 +154,7 @@ while ((Get-Date) -lt $until) {
     if (-not $more.ContainsKey('VICTORY_KEYS')) { $more.VICTORY_KEYS = $Keys }
     $line = ($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
     Write-Host ("[{0:HH:mm}] run {1}: {2}" -f (Get-Date), $next.Name, $line)
-    if ($DryRun) { Add-Content $doneFile $next.Name; continue }
+    if ($DryRun) { $shown += $next.Name; continue }
     $before = @(Get-ChildItem $runsRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
     $job = Start-Job -ScriptBlock {
         param($play, $exe, $more)
@@ -134,24 +179,33 @@ while ((Get-Date) -lt $until) {
     Get-Process victory -ErrorAction SilentlyContinue | Stop-Process -Force -Confirm:$false
     Wait-Job $job -Timeout 60 | Out-Null
     Remove-Job $job -Force
-    if ($runDir) { "ended: $(Get-Date -Format s) ($ended)" | Add-Content (Join-Path $runDir.FullName 'batch.txt') }
+    if ($runDir) { Add-Note $runDir.FullName "ended: $(Get-Date -Format s) ($ended)" }
+    $wrong = Test-Pictures
+    if ($runDir -and $CardCheck) { Add-Note $runDir.FullName "card after it: $(if ($wrong) { $wrong } else { 'draws right' })" }
     # The game never showed up (play.ps1 failed before starting it): the entry is not done, and the
     # next ones would fail the same way.
     if (-not $seen) {
-        if ($runDir) { 'the game never started: the entry is left to run again' | Add-Content (Join-Path $runDir.FullName 'batch.txt') }
+        if ($runDir) { Add-Note $runDir.FullName 'the game never started: the entry is left to run again' }
         Write-Host ("[{0:HH:mm}] batch stops: {1} never started the game (see scripts\play.ps1 -DryRun)" -f (Get-Date), $next.Name)
         break
     }
     # Closed by the batch before 4 minutes from 4 to 8 after the world's load: nothing measured.
     # (A run that ended by itself is a result, a crash say: it is not run again.)
     $load = if ($runDir -and $Minutes -ge 10 -and $ended -eq 'closed by the batch') { Get-WorldLoad $runDir.FullName } else { -1 }
-    if ($load -ne -1 -and ($null -eq $load -or $load -gt $Minutes * 60 - 480) -and -not $again[$next.Name]) {
+    if (-not $wrong -and $load -ne -1 -and ($null -eq $load -or $load -gt $Minutes * 60 - 480) -and -not $again[$next.Name]) {
         $again[$next.Name] = $true
         $what = if ($null -eq $load) { 'never loaded' } else { "loaded only at $([int]$load) s" }
-        "the world $what`: the entry runs once more" | Add-Content (Join-Path $runDir.FullName 'batch.txt')
+        Add-Note $runDir.FullName "the world $what`: the entry runs once more"
         Write-Host ("[{0:HH:mm}] {1}: the world {2}; it runs once more" -f (Get-Date), $next.Name, $what)
         Start-Sleep -Seconds 20
         continue
+    }
+    # (With the card drawing wrong the entry is not done: its pictures and times are the card's.)
+    if ($wrong) {
+        $still = Restore-Card $wrong
+        if (-not $still -and -not $again["card $($next.Name)"]) { $again["card $($next.Name)"] = $true; continue }
+        Write-Host ("[{0:HH:mm}] batch stops after {1}: {2}" -f (Get-Date), $next.Name, $(if ($still) { $still } else { 'the card came to draw wrong twice in this entry' }))
+        break
     }
     Add-Content $doneFile $next.Name
     Write-Host ("[{0:HH:mm}] {1} {2}" -f (Get-Date), $next.Name, $ended)

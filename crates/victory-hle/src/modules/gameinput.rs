@@ -1420,6 +1420,14 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // The pads of this PC left out (`VICTORY_NO_PAD=1`; off by
+            // default), the keyboard and the scripted keys as ever: for runs
+            // that are held against each other, where a stick that rests off
+            // its middle turns the camera a little more every minute.
+            static NO_PAD: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_NO_PAD").is_some_and(|v| v == "1"));
+            if *NO_PAD {
+                return None;
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }

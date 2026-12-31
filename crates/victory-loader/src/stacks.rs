@@ -1,6 +1,9 @@
 //! Where every thread is: `VICTORY_STACKS=<seconds>[,<seconds>...]` prints
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
+//! `VICTORY_STACKS=stall:<from>:<ms>:<times>` prints them instead, from that
+//! second on and so many times at most, whenever its submissions have stood at
+//! one value in memory, or the title has sent none, for that many milliseconds ([`victory_core::stall`]).
 
 use std::ffi::c_void;
 
@@ -27,6 +30,13 @@ pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("VICTORY_STACKS") else {
         return;
     };
+    if let Some(stall) = list.strip_prefix("stall:").map(stall_of) {
+        match stall {
+            Some(stall) => _ = std::thread::spawn(move || dump_stacks_in_stalls(stall)),
+            None => eprintln!("VIctory: VICTORY_STACKS={list} is not stall:<from>:<ms>:<times>"),
+        }
+        return;
+    }
     let times = schedule(&list);
     let start = std::time::Instant::now();
     std::thread::spawn(move || {
@@ -35,6 +45,40 @@ pub fn dump_stacks_on_schedule() {
             dump_stacks();
         }
     });
+}
+
+/// From when on, after how long and how many times.
+type Stall = (std::time::Duration, std::time::Duration, u32);
+
+fn stall_of(text: &str) -> Option<Stall> {
+    let [from, long, times] = text.split(':').collect::<Vec<_>>()[..] else { return None };
+    let long = std::time::Duration::from_millis(long.parse().ok()?);
+    Some((std::time::Duration::from_secs(from.parse().ok()?), long, times.parse().ok()?))
+}
+
+fn dump_stacks_in_stalls((from, long, times): Stall) {
+    use std::time::Duration;
+    std::thread::sleep(from);
+    for _ in 0..times {
+        let at = loop {
+            match victory_core::stall::standing() {
+                Some((at, already)) if already >= long => break at,
+                _ => std::thread::sleep(Duration::from_millis(2)),
+            }
+        };
+        // (0: the title has sent nothing.)
+        eprintln!("VIctory: the title's submissions stand at the value at {at:#x}");
+        dump_stacks();
+        let mut last = long;
+        while let Some((_, already)) = victory_core::stall::standing().filter(|&(now, _)| now == at) {
+            last = already;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        eprintln!("VIctory: they stood at the value at {at:#x} for {} ms", last.as_millis());
+        // (Not every one of a row of them: the threads stand still while
+        // their stacks are read.)
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// The times in a `VICTORY_STACKS` list (seconds, comma-separated), in
@@ -212,6 +256,14 @@ pub(crate) fn name_of(thread: HANDLE) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stall_is_read() {
+        let [from, long] = [std::time::Duration::from_secs(700), std::time::Duration::from_millis(40)];
+        assert_eq!(super::stall_of("700:40:12"), Some((from, long, 12)));
+        assert_eq!(super::stall_of("700:40"), None);
+        assert_eq!(super::stall_of("x:40:1"), None);
+    }
 
     #[test]
     fn another_threads_stack_unwinds_to_its_start() {

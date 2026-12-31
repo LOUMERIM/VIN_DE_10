@@ -34,6 +34,14 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
+## Other people's sources
+
+`third-party/<name>-<version>/` holds free software we build from source,
+every file as its project published it, with its licence. Each folder is
+entered in `THIRD_PARTY` in `xtask/src/policy.rs` with the kinds of file it
+may hold; the checks for size and for hidden data hold there too. Today:
+`libdeflate-1.27` (MIT), the half of it that unpacks.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the

@@ -65,8 +65,12 @@ pub(crate) fn tell(fence: usize, until: u64) -> bool {
         return false;
     }
     hold::close(&crate::host::may_write(flight));
+    crate::watch::since::told();
     // (Before the title knows.)
-    FLIGHT.fetch_max(flight, Release);
+    {
+        let _told = crate::descriptor::telling();
+        FLIGHT.fetch_max(flight, Release);
+    }
     #[cfg(feature = "diagnostics")]
     trail::note(trail::What::Told, 0, 0, flight);
     crate::fence::set_ahead(fence, until);
@@ -109,7 +113,9 @@ pub(crate) fn held() {
 pub(crate) fn log(frames: f64) {
     hold::log(frames);
     newer::log(frames);
+    crate::watch::since::log(frames);
     copies::log(frames);
+    crate::descriptor::later::log(frames);
     let [cut, early, away, held] = [0, 1, 2, 3].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames.max(1e-9));
     if crate::asked!("VICTORY_TELL_AHEAD") || was() {
         let ages: Vec<String> = crate::descriptor::host::REWRITTEN_AFTER
@@ -118,10 +124,14 @@ pub(crate) fn log(frames: f64) {
             .collect();
         tracing::info!(
             "per frame, descriptors of tables read in place made from another record 0, 1, 2, ... frames (at the end: or more) \
-             after a draw last read them: {}; tables made afresh for that {:.1}, slots shown later for it {:.1}",
+             after a draw last read them: {}; tables made afresh for that {:.1}, slots shown later for it {:.1}; buffer views written \
+             into slots draws read and made at once {:.1}, {:.1} of them in place of another; left as they were for another record of the same {:.1}",
             ages.join(", "),
             crate::draw::CHANGED_UNDER.swap(0, Relaxed) as f64 / frames.max(1e-9),
-            crate::descriptor::LATER_COUNT.swap(0, Relaxed) as f64 / frames.max(1e-9)
+            crate::descriptor::LATER_COUNT.swap(0, Relaxed) as f64 / frames.max(1e-9),
+            crate::descriptor::host::READ_AT_ONCE[0].swap(0, Relaxed) as f64 / frames.max(1e-9),
+            crate::descriptor::host::READ_AT_ONCE[1].swap(0, Relaxed) as f64 / frames.max(1e-9),
+            crate::descriptor::host::SAME_VIEW.swap(0, Relaxed) as f64 / frames.max(1e-9)
         );
     }
     if cut + early + away + held > 0.0 {

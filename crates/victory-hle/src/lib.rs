@@ -19,6 +19,7 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
+mod phases;
 mod registry;
 pub mod runtime;
 

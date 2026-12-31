@@ -270,6 +270,46 @@ fn records_past_the_count_run_empty() {
     check(false, Some(2));
 }
 
+/// A record that asks for more groups than its slice holds runs the ones that
+/// fit: an object lost its last pieces for a moment, not all of it.
+#[test]
+fn a_record_past_its_room_runs_the_groups_that_fit() {
+    let Some(device) = device() else {
+        eprintln!("no D3D12 device; skipped");
+        return;
+    };
+    let layout = layout(0);
+    let per_group: u64 = layout.bytes(1).iter().sum();
+    let regions = regions_in(&layout, 3 * per_group + 1024);
+    assert_eq!(regions.capacity, 3);
+    let args = [7, 1, 1, 2, 1, 1];
+    let draws = 2 * COMPUTE_STRIDE;
+    let out_dwords = ((draws + 2 * draw_stride(false)) / 4) as usize;
+    let words = run(
+        &device,
+        &args,
+        (2, 12),
+        None,
+        |_| plan((2, 12, false), &layout, &regions, false, 0x1_0000_0000, draws),
+        out_dwords,
+    );
+    assert_eq!(words[6..9], [3, 1, 1], "as many as fit");
+    assert_eq!(words[16..19], [0, 1, 1], "nothing is left for the next");
+    let at = (draws / 4) as usize;
+    assert_eq!(words[at + 2], 3 * 32 * 3, "and they are drawn");
+}
+
+/// What earlier runs found is read back: the largest of a program's lines, and
+/// nothing of a line that is no line.
+#[test]
+fn slices_are_kept_from_run_to_run() {
+    let kept = rooms("00000000000000ab 8192\n00000000000000cd 16384\n00000000000000ab 32768\nnonsense\n00000000000000ef 0\n12\n");
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[&0xab], 32 << 20);
+    assert_eq!(kept[&0xcd], 16 << 20);
+    assert_eq!([4, 5, 8, 9, 32].map(|mb| doublings_for(mb << 20, 4 << 20)), [0, 1, 1, 2, 3]);
+}
+
 #[test]
 fn the_buffer_fits_its_regions() {
     for prims in [0, 4] {

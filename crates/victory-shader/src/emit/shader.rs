@@ -76,6 +76,13 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// The root UAV `u<SLOT_EARLIER>` in [`ROOT_CBV_SPACE`] of a program that reads
+/// a buffer it writes as it was when the step began (`lower/earlier.rs`): the
+/// first [`EARLIER_BYTES`] of that buffer, which the host copies before the
+/// program's first dispatch behind a barrier.
+pub const SLOT_EARLIER: u8 = 252;
+/// Bytes of the [`SLOT_EARLIER`] buffer.
+pub const EARLIER_BYTES: u32 = 8 << 20;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address

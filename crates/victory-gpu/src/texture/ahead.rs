@@ -241,6 +241,8 @@ impl Worker {
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
         for job in jobs {
             job.staging.refresh();
+            #[cfg(feature = "diagnostics")]
+            crate::host::seen::uploaded(job.staging.memory(), "ahead");
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.

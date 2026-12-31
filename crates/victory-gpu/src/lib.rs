@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+mod earlier;
+#[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;
@@ -25,13 +27,21 @@ mod texlate;
 mod texstore;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(all(windows, test))]
+mod cardcheck;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+mod cool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+#[cfg(feature = "diagnostics")]
+mod born;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod census;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -66,6 +76,10 @@ mod port_rt;
 mod land;
 pub mod list;
 pub mod object;
+#[cfg(windows)]
+mod mvfg;
+#[cfg(windows)]
+mod pace;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
@@ -82,6 +96,8 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod rootends;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
@@ -177,13 +193,20 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// Command lists the title has sent: a few a frame on its loading screens and
+/// menus, some two hundred in the world.
+pub fn lists_sent() -> u64 {
+    queue::lists_sent()
+}
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view, title_memory_views};
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    Remapping, title_memory_all_remapped, title_memory_all_unmapping, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_written,
+    kernel_will_write,
 };

@@ -7,6 +7,8 @@
 
 use super::*;
 
+mod again;
+
 /// A part of memory compared as one.
 const PIECE: usize = 64 << 10;
 

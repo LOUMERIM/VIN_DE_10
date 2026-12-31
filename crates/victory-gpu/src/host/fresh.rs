@@ -45,7 +45,7 @@ pub(super) fn give(check: bool, list: Prelude) -> Option<Prelude> {
             for Moved(check, list) in rx {
                 // SAFETY: the list's submission has run (`Host::card_done`)
                 // and nothing records into it until it is taken.
-                if unsafe { list.0.Reset() }.is_ok() {
+                if unsafe { super::life::reset(&list.0) }.is_ok() {
                     let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
                     if check { ready.0.push(Moved(true, list)) } else { ready.1.push(Moved(false, list)) }
                 }

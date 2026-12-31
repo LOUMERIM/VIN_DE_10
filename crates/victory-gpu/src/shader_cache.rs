@@ -162,6 +162,29 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// [`build`] for `container`: programs that may have a loop inside a loop are told apart, whose
+/// loops share a budget (`VICTORY_NEST_LIMIT`). The others keep the key, and the translation,
+/// they had before it; `=0` finds the earlier translations of all again.
+fn build_of(container: &[u8]) -> [u8; 32] {
+    let build = build();
+    let nests = victory_shader::emit::nest_limit() && victory_shader::emit::may_nest(container);
+    let earlier = victory_shader::emit::earlier_on() && victory_shader::emit::reads_earlier(container);
+    if !nests && !earlier {
+        return build;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    // (Counted up when the budgets change.)
+    if nests {
+        hash.update(b"VICTORY_NEST_LIMIT=1, budgets 2");
+    }
+    // The solver that reads the buffer it writes as it was (`VICTORY_EARLIER`).
+    if earlier {
+        hash.update(b"VICTORY_EARLIER=1, 1");
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
@@ -176,7 +199,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &build_of(container), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -188,7 +211,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &build_of(container), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }

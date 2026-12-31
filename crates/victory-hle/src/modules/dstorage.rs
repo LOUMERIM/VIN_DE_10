@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
@@ -34,6 +34,14 @@ use victory_formats::bcpack::{self, Tables};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
+
+#[cfg(test)]
+mod cost;
+mod joined;
+mod phases;
+mod play;
+mod shield;
+mod turns;
 
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -218,7 +226,8 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let mut lane = Lane::new(desc.priority, desc.capacity);
+    lane.ring = id < turns::RING_QUEUES;
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -532,6 +541,10 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Nobody tells: workers held back ([`play`]) look for themselves.
+    held: Condvar,
+    /// How many workers started.
+    workers: AtomicUsize,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -556,6 +569,10 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    /// The streamer's queues ([`Lane::ring`]) share one clock, `ring_clock`:
+    /// among themselves the oldest read goes first ([`turns`]).
+    oldest: bool,
+    ring_clock: u64,
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -563,6 +580,8 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// Whether the world is loaded, for fewer readers in it.
+    play: play::Play,
 }
 
 /// A queue's requests in the scheduler.
@@ -580,6 +599,9 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// One of the streamer's queues, whose batches the title takes in the
+    /// order it sent them ([`turns`]).
+    ring: bool,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -590,6 +612,8 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     lane: u64,
+    /// The lane's class.
+    class: usize,
     seq: u64,
     request: Request,
     note: Note,
@@ -598,6 +622,13 @@ struct Job {
 
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
+
+/// How many workers: `VICTORY_DSTORAGE_WORKERS=n` (1 to 64), or one per
+/// logical processor. Fewer leaves more of the processors to the frame
+/// threads during streaming bursts, but loading can take longer.
+fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+    asked.map_or(processors, |n| n.clamp(1, 64))
+}
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
@@ -617,27 +648,59 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
+                    oldest: turns::oldest_first(),
+                    ring_clock: 0,
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    play: Default::default(),
                 }),
                 work: Condvar::new(),
+                workers: AtomicUsize::new(0),
                 finished: Condvar::new(),
+                held: Condvar::new(),
             })
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count(
+            std::env::var("VICTORY_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+        );
+        // `VICTORY_DSTORAGE_PRIORITY=below`: workers below normal, behind the
+        // frame threads (the title's own streaming thread already is).
+        let below = std::env::var("VICTORY_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim() == "below");
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if below {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            // SAFETY: the pseudo-handle of the calling thread.
+                            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        }
+                        work(scheduler, i)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        scheduler.workers.store(started, Ordering::Relaxed);
+        tracing::info!(
+            workers = started,
+            below,
+            raised_reads = turns::raise_reads(),
+            oldest_first = turns::oldest_first(),
+            wake_one = turns::wake_one(),
+            join = joined::on(),
+            shield = shield::on(),
+            in_play = play::readers(),
+            libdeflate = libdeflate(),
+            "dstorage: workers"
+        );
     });
     Some(scheduler)
 }
@@ -771,36 +834,83 @@ pub(crate) mod stream_log {
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// Worker `reader`: runs the next read of the most deserving queue.
+fn work(scheduler: &'static Scheduler, reader: usize) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        if lanes.held_back(reader) {
+            lanes = scheduler.held.wait_timeout(lanes, play::HELD).unwrap_or_else(|e| e.into_inner()).0;
+            continue;
+        }
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let behind = match joined::on() {
+            true => lanes.take_behind(&job, scheduler.workers.load(Ordering::Relaxed)),
+            false => Vec::new(),
+        };
+        let below = lanes.play.below();
         drop(lanes);
-        let started = std::time::Instant::now();
-        let traced = Traced::start(&job);
-        let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
-        reading.end();
-        walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
-        if let Some(traced) = traced {
-            traced.end(&job, &result);
+        play::stand(below);
+        // (What the read for all of them takes counts as the first one's.)
+        let mut started = std::time::Instant::now();
+        let mut raised = shield::raise(reader, &job);
+        let together = joined::read(&job, &behind);
+        for next in behind {
+            drop(run(scheduler, std::mem::replace(&mut job, next), together.as_ref(), started, raised));
+            started = std::time::Instant::now();
+            raised = shield::raise(reader, &job);
         }
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
+        lanes = run(scheduler, job, together.as_ref(), started, raised);
     }
 }
 
+/// Runs a read that was started, and hands in its result.
+fn run<'a>(
+    scheduler: &'a Scheduler,
+    job: Job,
+    together: Option<&joined::Together>,
+    started: std::time::Instant,
+    mut raised: Option<shield::Shield>,
+) -> MutexGuard<'a, Lanes> {
+    let within = phases::within(phases::Phase::Rest);
+    let traced = Traced::start(&job);
+    let reading = victory_gpu::timeline::span("streaming: a request");
+    let result = joined::run_request(&job.request, together);
+    reading.end();
+    walls_request(&job.request, &result, started);
+    stream_log::request(&job, started, &result);
+    if let Some(traced) = traced {
+        traced.end(&job, &result);
+    }
+    let handing_in = phases::within(phases::Phase::HandIn);
+    let mut lanes = shield::lock(&scheduler.lanes, &mut raised);
+    drop(handing_in);
+    lanes.finish(&job, result);
+    lanes.count(&job, started);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
+    if raised.is_some() {
+        // (Not with the lock: this thread may lose its processor here.)
+        drop(lanes);
+        drop(raised);
+        lanes = scheduler.lock();
+    }
+    drop(within);
+    phases::count();
+    lanes
+}
+
 impl Lanes {
+    /// Whether worker `reader` does not read now ([`play`]).
+    fn held_back(&mut self, reader: usize) -> bool {
+        let Self { play, lanes, .. } = self;
+        play.holds(reader, || lanes.values().map(|l| l.reads.len()).sum())
+    }
+
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
@@ -840,28 +950,38 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let (oldest, ring_clock) = (self.oldest, self.ring_clock);
+        let clock_of = |l: &Lane| if oldest && l.ring { ring_clock } else { l.clock };
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter_map(|(&id, l)| Some((clock_of(l), l.reads.front()?.0, id)))
             .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let lane = self.lanes.get(&id)?;
+        let (staging, clock) = (staging_bytes(&lane.reads.front()?.1.request), clock_of(lane));
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        self.now = self.clock[class];
+        self.lane_now[class] = clock;
+        self.begin(id)
+    }
+
+    /// Takes the first read of the queue `id` and charges it to the queue, its
+    /// class and the staging buffer.
+    fn begin(&mut self, id: u64) -> Option<Job> {
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
-        self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
-        lane.clock += size;
+        self.clock[lane.class] += size * COST[lane.class];
+        *(if self.oldest && lane.ring { &mut self.ring_clock } else { &mut lane.clock }) += size;
         Some(Job {
             lane: id,
+            class: lane.class,
             seq,
             request,
             note,
@@ -895,10 +1015,15 @@ impl Lanes {
         {
             self.clock[class] = self.clock[class].max(self.now);
         }
+        let ring_idle = self.oldest && self.lanes.values().all(|l| !l.ring || l.reads.is_empty());
         let Some(lane) = self.lanes.get_mut(&id) else {
             return;
         };
-        if lane.reads.is_empty() {
+        if self.oldest && lane.ring {
+            if ring_idle {
+                self.ring_clock = self.ring_clock.max(self.lane_now[class]);
+            }
+        } else if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
@@ -929,6 +1054,7 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            ring: false,
         }
     }
 
@@ -1328,8 +1454,7 @@ fn queue(this: QueueRef, command: Command) {
                 commands = lane.unsubmitted.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
-            lanes.submit(id, true);
-            scheduler.work.notify_all();
+            scheduler.submit(&mut lanes, id, true);
             continue;
         }
         lanes = scheduler
@@ -1342,8 +1467,7 @@ fn queue(this: QueueRef, command: Command) {
     };
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id, true);
-        scheduler.work.notify_all();
+        scheduler.submit(&mut lanes, id, true);
     }
 }
 
@@ -1360,8 +1484,7 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id, false);
-    scheduler.work.notify_all();
+    scheduler.submit(&mut lanes, id, false);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1372,8 +1495,9 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// Reads, inflates and/or unpacks, and writes one request. `given`: its bytes,
+/// if they were read already ([`joined`]).
+fn execute(request: &Request, given: Option<&[u8]>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1402,13 +1526,23 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, size, |out| match given {
+            Some(bytes) => {
+                out.copy_from_slice(bytes);
+                Ok(size)
+            }
+            None => read_into(request, out).map(|()| size),
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = match given {
+        Some(bytes) => Cow::Borrowed(bytes),
+        None => read_source(request).map_err(|hr| fail(hr, "reading the source"))?,
+    };
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
+        let _unpacking = phases::within(phases::Phase::Unpack);
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
@@ -1431,10 +1565,37 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     Ok(())
 }
 
+/// `VICTORY_INFLATE=libdeflate`: zlib data are unpacked with libdeflate, which
+/// has the whole stream and its whole room before it, and not with zlib-rs.
+fn libdeflate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| turns::is("VICTORY_INFLATE", "libdeflate"))
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if libdeflate() { inflate_whole(source, out) } else { inflate_streamed(source, out) }
+}
+
+/// [`inflate`] with libdeflate.
+fn inflate_whole(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static UNPACK: std::cell::RefCell<Option<victory_deflate::Decompressor>> =
+            std::cell::RefCell::new(victory_deflate::Decompressor::new());
+    }
+    UNPACK.with_borrow_mut(|unpack| match unpack {
+        Some(unpack) => unpack.zlib(source, out).map_err(|why| {
+            tracing::debug!(?why, "dstorage: zlib stream");
+            INVALID_DATA
+        }),
+        None => inflate_streamed(source, out),
+    })
+}
+
+/// [`inflate`] with zlib-rs.
+fn inflate_streamed(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1549,13 +1710,17 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .files;
+    let _reading = phases::within(phases::Phase::Read);
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
         if done == out.len() {
             break Ok(());
         }
-        let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
+        let raised = turns::raised(out.len() - done);
+        let read = shield::drive(|| files.read_at(&mut out[done..], request.offset + done as u64));
+        drop(raised);
+        let error = match read {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
                 done += n;
@@ -1600,11 +1765,16 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
+        let opening = phases::within(phases::Phase::Open);
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+        drop(opening);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+        let unpacking = phases::within(phases::Phase::Unpack);
         let filled = fill(out).map(drop);
+        drop(unpacking);
+        let _saying = phases::within(phases::Phase::Said);
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -1617,7 +1787,9 @@ fn into_destination(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
+    let opening = phases::within(phases::Phase::Open);
     let mut pages = page_list(list, offset, len);
+    drop(opening);
     // The title sees its destination through the pages its list names: if
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
@@ -1650,13 +1822,21 @@ fn into_pages(
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    let opening = phases::within(phases::Phase::Open);
+    let window = super::xmem::page_window(pages, offset, len);
+    drop(opening);
+    if let Some(mut window) = window {
+        let unpacking = phases::within(phases::Phase::Unpack);
         let filled = fill(window.bytes()).map(drop);
+        drop(unpacking);
+        let _saying = phases::within(phases::Phase::Said);
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
     let mut data = vec![0; len];
+    let unpacking = phases::within(phases::Phase::Unpack);
     let n = fill(&mut data)?;
+    drop(unpacking);
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
@@ -1673,6 +1853,7 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        let _saying = phases::within(phases::Phase::Said);
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
@@ -1780,7 +1961,7 @@ mod tests {
         factory
     }
 
-    fn open(path: &std::path::Path) -> *mut c_void {
+    pub(super) fn open(path: &std::path::Path) -> *mut c_void {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let open: extern "system" fn(*mut c_void, *const u16, *const Guid, Out) -> HRESULT =
             call(factory(), 0x20);
@@ -1824,7 +2005,7 @@ mod tests {
         queue
     }
 
-    fn request(
+    pub(super) fn request(
         options: u64,
         destination: *mut c_void,
         destination_size: usize,
@@ -1877,7 +2058,7 @@ mod tests {
         result(array, index)
     }
 
-    fn file_with(bytes: &[u8]) -> (tempfile::TempDir, *mut c_void) {
+    pub(super) fn file_with(bytes: &[u8]) -> (tempfile::TempDir, *mut c_void) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.bin");
         std::fs::write(&path, bytes).unwrap();
@@ -1885,7 +2066,7 @@ mod tests {
         (dir, file)
     }
 
-    fn pattern(n: usize) -> Vec<u8> {
+    pub(super) fn pattern(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
     }
 
@@ -1899,7 +2080,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
     }
 
-    fn compress_zlib(plain: &[u8]) -> Vec<u8> {
+    pub(super) fn compress_zlib(plain: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; zlib_rs::compress_bound(plain.len())];
         let (packed, rc) =
             zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(6));
@@ -2116,7 +2297,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, None), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2147,7 +2328,7 @@ mod tests {
                 let file = Files::open_for_test(&path, mode);
                 let at: Vec<u64> = (0..READS).map(|_| (random() % (len - SIZE as u64)) & !15).collect();
                 for pass in ["cold", "again"] {
-                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let next = AtomicUsize::new(0);
                     let busy = AtomicU64::new(0);
                     let start = Instant::now();
                     std::thread::scope(|s| {
@@ -2203,7 +2384,7 @@ mod tests {
     }
 
     /// Lanes without workers: what `start` picks, and when statuses land.
-    fn lanes(staging: u64) -> Lanes {
+    pub(super) fn lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
             next_id: 0,
@@ -2214,14 +2395,17 @@ mod tests {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
+            oldest: false,
+            ring_clock: 0,
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            play: Default::default(),
         }
     }
 
-    fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
+    pub(super) fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
@@ -2273,6 +2457,15 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn worker_count_follows_the_processors_and_the_switch() {
+        assert_eq!(worker_count(None, 24), 24);
+        assert_eq!(worker_count(None, 128), 128); // unset: as before, unclamped
+        assert_eq!(worker_count(Some(0), 24), 1);
+        assert_eq!(worker_count(Some(8), 24), 8);
+        assert_eq!(worker_count(Some(100), 24), 64);
     }
 
     #[test]
@@ -2497,58 +2690,60 @@ mod tests {
 
     #[test]
     fn zlib_inflate_handles_short_exact_empty_and_bad_streams() {
-        let plain = pattern(65_537);
-        let packed = compress_zlib(&plain);
+        for inflate in [inflate_streamed, inflate_whole] {
+            let plain = pattern(65_537);
+            let packed = compress_zlib(&plain);
 
-        // Exact fit.
-        let mut exact = vec![0u8; plain.len()];
-        assert_eq!(inflate(&packed, &mut exact), Ok(plain.len()));
-        assert_eq!(exact, plain);
+            // Exact fit.
+            let mut exact = vec![0u8; plain.len()];
+            assert_eq!(inflate(&packed, &mut exact), Ok(plain.len()));
+            assert_eq!(exact, plain);
 
-        // Short stream into a larger buffer passes and returns bytes written;
-        // guard bytes outside the slice passed to `inflate` stay untouched.
-        let mut larger = vec![0xAA; plain.len() + 64];
-        assert_eq!(
-            inflate(&packed, &mut larger[..plain.len() + 32]),
-            Ok(plain.len())
-        );
-        assert_eq!(&larger[..plain.len()], &plain[..]);
-        assert!(larger[plain.len() + 32..].iter().all(|&b| b == 0xAA));
+            // Short stream into a larger buffer passes and returns bytes written;
+            // guard bytes outside the slice passed to `inflate` stay untouched.
+            let mut larger = vec![0xAA; plain.len() + 64];
+            assert_eq!(
+                inflate(&packed, &mut larger[..plain.len() + 32]),
+                Ok(plain.len())
+            );
+            assert_eq!(&larger[..plain.len()], &plain[..]);
+            assert!(larger[plain.len() + 32..].iter().all(|&b| b == 0xAA));
 
-        // Empty valid stream passes for empty or non-empty destinations.
-        let empty = compress_zlib(&[]);
-        assert_eq!(inflate(&empty, &mut []), Ok(0));
-        let mut scratch = [0x55u8; 4];
-        assert_eq!(inflate(&empty, &mut scratch), Ok(0));
+            // Empty valid stream passes for empty or non-empty destinations.
+            let empty = compress_zlib(&[]);
+            assert_eq!(inflate(&empty, &mut []), Ok(0));
+            let mut scratch = [0x55u8; 4];
+            assert_eq!(inflate(&empty, &mut scratch), Ok(0));
 
-        // Oversized stream (destination too small, including empty) fails.
-        let mut small = vec![0u8; plain.len() - 1];
-        assert_eq!(inflate(&packed, &mut small), Err(INVALID_DATA));
-        assert_eq!(inflate(&packed, &mut []), Err(INVALID_DATA));
+            // Oversized stream (destination too small, including empty) fails.
+            let mut small = vec![0u8; plain.len() - 1];
+            assert_eq!(inflate(&packed, &mut small), Err(INVALID_DATA));
+            assert_eq!(inflate(&packed, &mut []), Err(INVALID_DATA));
 
-        // Truncated stream (missing trailer or payload bytes) fails.
-        let mut out = vec![0u8; plain.len()];
-        assert_eq!(
-            inflate(&packed[..packed.len() - 1], &mut out),
-            Err(INVALID_DATA)
-        );
-        assert_eq!(
-            inflate(&packed[..packed.len() / 2], &mut out),
-            Err(INVALID_DATA)
-        );
-        assert_eq!(inflate(&[], &mut out), Err(INVALID_DATA));
+            // Truncated stream (missing trailer or payload bytes) fails.
+            let mut out = vec![0u8; plain.len()];
+            assert_eq!(
+                inflate(&packed[..packed.len() - 1], &mut out),
+                Err(INVALID_DATA)
+            );
+            assert_eq!(
+                inflate(&packed[..packed.len() / 2], &mut out),
+                Err(INVALID_DATA)
+            );
+            assert_eq!(inflate(&[], &mut out), Err(INVALID_DATA));
 
-        // Corrupt Adler-32 trailer fails.
-        let mut bad_adler = packed.clone();
-        *bad_adler.last_mut().unwrap() ^= 1;
-        assert_eq!(inflate(&bad_adler, &mut out), Err(INVALID_DATA));
+            // Corrupt Adler-32 trailer fails.
+            let mut bad_adler = packed.clone();
+            *bad_adler.last_mut().unwrap() ^= 1;
+            assert_eq!(inflate(&bad_adler, &mut out), Err(INVALID_DATA));
 
-        // Corrupt header/payload fails, and subsequent valid inflate on the
-        // same thread still succeeds (verifies thread-local state reset).
-        let mut bad_body = packed.clone();
-        bad_body[2] ^= 0xFF;
-        assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
-        assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
-        assert_eq!(out, plain);
+            // Corrupt header/payload fails, and subsequent valid inflate on the
+            // same thread still succeeds (verifies thread-local state reset).
+            let mut bad_body = packed.clone();
+            bad_body[2] ^= 0xFF;
+            assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
+            assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
+            assert_eq!(out, plain);
+        }
     }
 }

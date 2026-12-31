@@ -392,20 +392,27 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    title_memory_views(&[(at, len, section, offset)]);
+}
+
+/// [`title_memory_view`] of several views: address, bytes, section and offset.
+pub fn title_memory_views(views: &[(usize, usize, usize, u64)]) {
     {
         let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
+        for &(at, len, section, offset) in views {
+            v.views.insert(at, (len, section, offset));
+            for k in 0..len.div_ceil(K64) {
+                let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
+                shown.push(at + k * K64);
+                let twice = shown.len() == 2;
+                v.pages_twice += usize::from(twice);
+            }
         }
     }
-    // This view is writable from now on: a guard over the same bytes at
+    // These views are writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    crate::watch::views_mapped(views);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):

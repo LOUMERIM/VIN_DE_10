@@ -672,29 +672,67 @@ fn made_now(texture: &ID3D12Resource) {
         }
         recent.push_back((raw, now));
     }
+    unseen_yet(texture);
+}
+
+/// `texture`, which the title fills, was made with memory of its own: lists
+/// already sent must not find it in a slot they read by index either
+/// ([`begun_before`]). With the blocks off, as the low profile was, that held
+/// for no texture at all. (Not known to be what stops the card in play: on
+/// 2026-12-27 it stopped with the blocks and without them.)
+/// `VICTORY_NEW_ALONE_LATER=0`: not told of, as before.
+pub(crate) fn made_alone(texture: &ID3D12Resource) {
+    if crate::toggled!("VICTORY_NEW_ALONE_LATER") {
+        ALONE.fetch_add(1, Ordering::Relaxed);
+        unseen_yet(texture);
+    }
+}
+
+/// Textures told of by [`made_alone`], since the start.
+pub(crate) static ALONE: AtomicU64 = AtomicU64::new(0);
+
+/// Notes the submissions begun before `texture` was made ([`UNSEEN`]).
+fn unseen_yet(texture: &ID3D12Resource) {
+    let raw = texture.as_raw() as usize;
     let begun = crate::host::submissions().0;
     NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
     let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let finished = crate::host::submissions().1;
-    // Those every submission begun before them has left behind are no
-    // one's concern any more (and a raw pointer may come again).
-    unseen.retain(|_, b| *b > finished);
-    unseen.insert(raw, begun);
+    unseen.made(raw, begun, crate::host::submissions().1);
 }
 
-/// Pooled textures made while submissions begun before them may still run:
+/// Textures by address, each with the submissions begun when it was made.
+#[derive(Default)]
+struct Unseen(std::collections::HashMap<usize, u64>);
+
+impl Unseen {
+    /// `texture` was made with `begun` submissions begun and `finished` done.
+    fn made(&mut self, texture: usize, begun: u64, finished: u64) {
+        // Those every submission begun before them has left behind are no
+        // one's concern any more (and a raw pointer may come again).
+        self.0.retain(|_, b| *b > finished);
+        self.0.insert(texture, begun);
+    }
+
+    /// The submissions begun when `texture` was made, if one of them is not
+    /// among the `finished`.
+    fn begun(&self, texture: usize, finished: u64) -> Option<u64> {
+        self.0.get(&texture).copied().filter(|&begun| begun > finished)
+    }
+}
+
+/// Textures the title fills made while submissions begun before them may still run:
 /// the submissions begun when each was made.
-static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
+static UNSEEN: std::sync::LazyLock<Mutex<Unseen>> = std::sync::LazyLock::new(Default::default);
 /// The newest of those numbers (nothing to look up once it has finished).
 static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a texture was made in a block while a submission begun before
-/// it may still run ([`begun_before`]).
+/// Whether a texture was made while a submission begun before it may still
+/// run ([`begun_before`]).
 pub(crate) fn any_unseen() -> bool {
     NEWEST_BEGUN.load(Ordering::Relaxed) > crate::host::submissions().1
 }
 
-/// The submissions begun when `texture` was made in a block, if one of
+/// The submissions begun when `texture` was made, if one of
 /// those may still be on the card: lists already sent then must not find it
 /// in a slot they read by index ([`crate::descriptor::host::show_new_later`]).
 /// Every device loss with the pool in the report (runs n08, n11, n15,
@@ -708,7 +746,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     let finished = crate::host::submissions().1;
     let raw = texture.as_raw() as usize;
     let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
-    unseen.get(&raw).copied().filter(|&begun| begun > finished)
+    unseen.begun(raw, finished)
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
@@ -763,6 +801,8 @@ pub(crate) unsafe fn texture(
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
         };
+        #[cfg(feature = "diagnostics")]
+        let _born = crate::born::of("a block of texture memory", BLOCK);
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
@@ -777,6 +817,8 @@ pub(crate) unsafe fn texture(
         }
         heap
     })?;
+    #[cfg(feature = "diagnostics")]
+    let _born = crate::born::of("a texture in a block", piece.len);
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -823,6 +865,9 @@ pub(crate) fn relieve_staging() -> u64 {
 }
 
 #[cfg(test)]
+mod room;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -833,6 +878,25 @@ mod tests {
         assert!(!staging_on_for(None, false));
         assert!(staging_on_for(Some(OsStr::new("1")), false));
         assert!(!staging_on_for(Some(OsStr::new("0")), true));
+    }
+
+    #[test]
+    fn a_new_texture_waits_for_the_submissions_begun_before_it() {
+        let mut unseen = Unseen::default();
+        unseen.made(0x100, 7, 5);
+        assert_eq!(unseen.begun(0x100, 5), Some(7));
+        assert_eq!(unseen.begun(0x100, 6), Some(7));
+        assert_eq!(unseen.begun(0x100, 7), None);
+        assert_eq!(unseen.begun(0x200, 5), None);
+        // The next one made drops those nothing on the card precedes, and one
+        // at an address that comes again counts from its own making.
+        unseen.made(0x300, 9, 8);
+        assert_eq!(unseen.0.len(), 1);
+        unseen.made(0x300, 12, 8);
+        assert_eq!(unseen.begun(0x300, 9), Some(12));
+        // Nothing on the card when it was made: shown at once.
+        unseen.made(0x400, 12, 12);
+        assert_eq!(unseen.begun(0x400, 12), None);
     }
 
     #[test]

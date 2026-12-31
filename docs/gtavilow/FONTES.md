@@ -195,7 +195,7 @@ Nenhuma destas chaves existe no nosso código. Em ordem do que esperamos ganhar 
 4. CPU por frame: `VICTORY_BURY_ASIDE` (os objetos soltos liberados numa thread própria), `VICTORY_PLANE_SAME` (texturas de um
    canal reenviadas só quando mudam), `VICTORY_FAULT_ASK`/`VICTORY_PLANE_PIN` (menos VirtualQuery e espera de lock), o PR #36
    (pool de 16 MiB para texturas no PC, buffers de upload reusados).
-5. `VICTORY_DSTORAGE_PRIORITY` (`dstorage.rs`, ~30 linhas): os workers do DirectStorage abaixo do normal; num Ryzen 5 4500 de
+5. (portado em 29/12 do Belobug `9a19fd31e`, com `VICTORY_DSTORAGE_WORKERS`; desligado) `VICTORY_DSTORAGE_PRIORITY` (`dstorage.rs`, ~30 linhas): os workers do DirectStorage abaixo do normal; num Ryzen 5 4500 de
    6 núcleos, os da frame vêm primeiro.
 6. `VICTORY_SAMPLER_ORDER` (`pipeline/samplers.rs`): samplers estáticos em ordem fixa, para o cache do driver achar os
    pipelines entre rodadas.
@@ -811,3 +811,144 @@ faz isso no tradutor, para todo programa que caiba (`VICTORY_WAVE_PAIRS`), sem s
   inteiro. Conferir o tamanho dos nossos quando a VRAM voltar a ser o assunto.
 - **Buffers esparsos na Vega** (`nomesh` `cca323036`): a fila de cópia trava em buffers reservados com barreiras antigas;
   eles passaram a buffers inteiros. Não vimos essa trava na RX 580.
+
+## Revisão de 2026-12-24 (noite): todas as fontes, a pedido do usuário, e os forks novos do GitHub
+
+Fetch de 34 remotos. Só `nomesh` (`vodka-dev` `1a65c4026`, base Vodka 0.9.2, e o ramo novo `lmb-dev` `b9cb5e12c`) e `pengvin` (0.3.2,
+`d3d6687c8`, sem interesse aqui) mudaram. **Fora do ar no GitHub:** `bogdy`, `carl`, `dexnom`, `eikkapine`, `foxhound`, `jaxe`, `larp`,
+`larpamd`, `larpcity`, `lobomfz`, `minixs`, `nvidia`, `razda`, `reterry`, `revrdna3`, `rx580`, `vodka`, `vktory`, `vodkardna`; `avatarmanz`
+e `belobug` não respondem. O que já tínhamos deles segue no repositório local. Os novos foram lidos só pela página (nenhum clonado nem
+executado), todos GPL-3.0: `gabztoo/LumeGX-RDNA1`, `capivaracode-br/LokesAMD`, `xSavunBeyHD/redline`, `JonathanMXO/vespera`,
+`KitekNotFound/viking` (placas de 4 GB), `gr33nimax/beer-r3100` (CPU fraca), `huesss/Kolba`.
+
+**Para as travas da placa (S42) e as figuras erradas de um quadro (S35, S36), o mais importante:**
+
+- `LumeGX` `c578e6a7f` (`descriptor/host/slotgap.rs`): uma vaga de buffer escolhida por número é refeita uma vez por quadro; a que o título
+  regrava depois disso ainda mostra a vista **antiga** às listas gravadas em seguida. O programa lê bytes de outro formato, tira deles um
+  deslocamento para uma vista de raiz, que não tem limite, e a placa se perde. Cura deles: a vaga fica nula até ser refeita
+  (`LARP_SLOT_NULL_FIRST=1`). **Aqui já fechado, e melhor, pela D-090:** a vista de buffer regravada é feita na hora, não fica nula.
+- O mesmo commit (`oldcopy.rs`, `LARP_SLOT_REMAKE`): vaga que mostra a cópia anterior de uma geometria é refeita quando a lista que enche a
+  nova já rodou.
+- `nomesh` `1a65c4026` e `86a998db5` (`root-srv-upload-padding`, `root-cbv-bounded-tail`, `promoted-root-zero-fail-closed`): vista de raiz
+  maior que o bloco de upload do título vira uma cópia completada com zeros, em vez de ler além do fim. São para Vega, só ondas de 64.
+- `LumeGX` `a3a300e25` (desenho indireto conferido antes de rodar, desenho indexado sem índices pulado) e `13f9aa8ba` (a placa anota o passe
+  que começou e o que acabou; ao cair, o relato diz qual era).
+
+**Geração de quadros (o "FSR" que o usuário quer):** o `LokesAMD` tem um gerador próprio, sem DLL de fabricante (`mvfg.rs` e `mvfg.hlsl`,
+compilado em cs_5_1): usa a profundidade e os vetores de movimento do título, faz de 1 a 5 quadros para cada um e pode ir para uma fila de
+compute própria (`d6a832526`, lá ainda sem medida). Melhor candidato que o FSR 3: roda em qualquer placa e não pede download. O custo que
+eles anotam é 4,2 ms de 37 numa RX 7600 a 4x; em 2x numa RX 580 não se sabe.
+
+**Para a VRAM:** `LokesAMD` `38245b6e0` (heaps de 8, 16 ou 32 MB em placas de menos de 10 GB, em vez de 128: ~250 MB livres dentro deles em
+vez de ~475), `redline` `07271cf45` (32 MB), `vespera` `87d3bc478` e `7f63cd1b1` (textura que a placa solta fica guardada na memória do PC;
+geometria que ninguém alcança vai para lá). **Para a CPU:** `LumeGX` `e6afa0801` (a lista volta a servir assim que foi enviada).
+
+## Revisão de 2026-12-28 (madrugada)
+
+Só o `nomesh` anda (`vodka-continued-dev` `f8f0e72a3`, que já juntou a versão 1.1.3 de cima); `pengvin` foi a 0.3.3 e `lite` só mexeu em texto. Os 19 do
+GitHub da revisão anterior seguem fora do ar: **não buscar neles** (a busca abre o pedido de login do Git e fica presa). Usar sempre
+`GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git fetch <remoto>` e só em `nomesh`, `pengvin`, `lite`, `oldwolf`, `amdum`, `pascal`, `hydra`, `lowtide`, `nvfj`.
+O código do `nomesh` vem em `research/<nome>/*.patch.gz`: lê-se com `git show <commit>:<arquivo> | gunzip`.
+
+- `0a7a9e590` (cópia entre texturas que dividem a memória, refeita por número de escritas e não pelo estado): a brecha existe no nosso
+  `texture::alias` quando **duas** vistas leem a mesma origem, mas aqui cada origem tem uma vista só (59 de 59 na `lim3-k`). Cópias à toa: poucas
+  dezenas por quadro na `rec3`, pequenas. Não portado; portar se um dia aparecerem duas vistas para uma origem.
+- `d1051d390` (esperas de escrita só do recurso, numa Vega 56: 1.451 → 95 esperas globais por quadro, −5,0 % e −8,4 % do quadro). Aqui
+  as esperas das malhas já vão juntas (D-039, `VICTORY_JOIN_BARRIERS`); sobram 700 a 880 por quadro dos grupos do próprio jogo. Pista para quando a placa voltar a
+  ser o limite.
+- Relato #340 de lá: uma RX 570 de 8 GB rodou 23 h 58 min sem trava, limitada a 20 fps, com a placa 141 MB acima do orçamento o tempo todo.
+
+## Revisão de 2026-12-29 (noite)
+
+Pedida pelo usuário às 21:21. **O `larpcity` voltou, em endereço novo:** `https://git.larpcity.xyz/larpcity/larp.git` (remoto `larpcityxyz`, só a `main`;
+responde sem login; a página de cada commit no navegador fica atrás de um "Just a moment", o `git fetch` não). São **1.157 commits** desde a nossa
+última cópia (15/12), até `e3f980b0f` (29/12). Lidos os títulos que falam de leitura de arquivos, processador, AMD, malhas, geração de quadros e trava, e o texto de
+uns trinta. Os de antes do `larpcityxyz` seguem fora do ar (`avatarmanz` e `belobug` respondem 502).
+`pengvin` e `lite`: nada novo desde a madrugada de 28/12. **O `nomesh` andou** (`vodka-continued-dev` `f8f0e72a3` → `64b282628`, 76 commits; a primeira busca estourou o tempo
+e quase passou por "nada novo"): a busca dele leva mais de 25 s, dar tempo e pedir só as branches `vodka-continued-dev`, `vodka-dev` e `vodka-patch`.
+
+No GitHub (lidos pela página e pelo texto do commit, nada baixado para rodar), GPL-3.0: `gabztoo/LumeGX-RDNA1` (até 29/12), `2archiver/Shiraz`
+(até 29/12, placas de 4 GB), `kazin1898/Larp-Navi` (RX 5000 sem malhas, até 26/12), `capivaracode-br/LokesAMD` (até 27/12), `ka1qux/clancy-larp` (até 29/12, motor
+próprio, pouco serve), `gr33nimax/beer-r3100` (até 28/12), `lewisdoesstuff/qfv` (Vulkan, NVIDIA; as ideias chegam pelos outros). `vespera`, `viking` e
+`Kolba` não andaram; `redline` foi a 0.5.0 em 26/12 (tetos de VRAM para placas de 8 GB, que aqui já temos por outro caminho, e um pedido de leitura que reaproveita a memória, `6cac3312d`). `cgz12345/vodka-legacy` (malhas por compute em placas antigas) só publica texto e o programa pronto, sem o código. **Repositórios "GTA 6 PC … download for Windows" criados em 29/12 são
+isca: não abrir.**
+
+**Portado nesta noite, desligado, a medir de dia (S14, a chegada à loja):**
+
+1. **A leitura que o jogo espera vai primeiro** (`LumeGX` `8b37ccb6a`, SonicRaT): o jogo reparte cada lote de leituras em dezesseis filas e só aceita os
+   lotes na ordem em que mandou. Nós atendemos as filas em rodízio, então lotes novos terminam antes dos velhos, sem serventia. `VICTORY_DSTORAGE_OLDEST=1`. As nossas
+   medidas confirmam as dezesseis filas (26 a 32 mil pedidos em cada, a 17ª é a do som). **Conta com os pedidos gravados na `dsl1-k`, 760–900 s:** esperas acima de 100 ms
+   na ordem do jogo, 38 % → 30 %; a de 90 %, 494 → 308 ms. A de 99 % (1,4 s) não muda.
+2. **Cada pedido acorda só as threads de que precisa** (`larpcity` `6808b818d`, do Darner): hoje cada envio acorda as doze. `VICTORY_DSTORAGE_WAKE=one`.
+3. **A thread que espera o disco fica acima do normal só durante a leitura** (mesmo commit): `VICTORY_DSTORAGE_PRIORITY=read`.
+4. **Quem espera a primeira sinalização da placa não espera o resto** (`larpcity` `da4210b8d`; `Shiraz` `cfdadcc2b`): `VICTORY_LAND_EACH=1`.
+
+**A mesma conta contra o teste que estava marcado:** com 4 threads de leitura a espera na ordem do jogo passaria de 50 ms para 4,4 s (metade dos pedidos); com 6,
+702 ms. A conta usa a demora de cada leitura medida com doze threads ao mesmo tempo, então exagera; mas o teste de `VICTORY_DSTORAGE_WORKERS=4` fica atrás dos quatro acima.
+
+**A portar, na ordem:**
+
+- **Portada (29/12, noite), desligada: `VICTORY_DSTORAGE_JOIN=1`, 31 % das leituras da chegada.** `larpcity` `6808b818d`, a terceira parte: leituras vizinhas do mesmo arquivo numa ida só ao disco. Pela conta, 12 % dos nossos pedidos iriam de carona (22 % se valer
+  também para os blocos BCPack): ganho pequeno perto do item 1.
+- `Shiraz` `d03d59848` (ideia do `qfv`): quando a thread do jogo que recebe o que foi lido passa de 80 ms sem processador, ganha prioridade em rajadas de 12 ms.
+  É para seis núcleos ocupados, o nosso caso. Precisa achar o lugar no jogo.
+- `larpcity` `6033d0add` (do `LokesAMD`): já temos a regra. `LumeGX` `e03fdb6bd`, `2f5a6ee79` e `4c45050b7`: sujeira do vidro anda com o vidro (0,2 a 0,3 ms por quadro numa RX 5700 XT), menos rastro
+  em curva e em velocidade. Serve para a S57 (vista dobrada pela janela): comparar com as nossas regras nos quadros guardados.
+  **Usado (29/12, noite):** a ideia de `e03fdb6bd` (profundidade por bloco de 16x16), procurando mais longe em vez de mais perto: SUSPEITAS, S57.
+- `larpcity` `7f006e177`: quadro gerado em 6 passes em vez de 16. O nosso já caiu para 2,95 ms por quadro do jogo; os passes que sairiam somam menos de 0,6 ms.
+- `larpcity` `107127d8c` (pular pedaços de 2 MB em que nada foi escrito), `1a9a9c41f` (a thread que solta memória em prioridade normal), `754c6831a` (lugares do som),
+  `eb506adf2` (piso de prioridade para as threads do jogo): processador, opcionais lá.
+- `larpcity` `63ba97cd8` e `aa0d59604` (cópias que se sobrepõem num envio só; não segurar a fila por cópia que já acabou): ~1,2 ms da placa numa RX 6650 XT.
+- `larpcity` `54f3bc575` (cada saída da malha escrita num lugar só) e `de33f7df2`: compilador de placas novas; aqui a malha é por compute, conferir antes se se aplica.
+- `larpcity` `4329c77b0` (proteção de escrita que sobrevive à vista que a pediu) e `LumeGX` `bbba78aab` (proteger só memória que as vistas do jogo mostram): estabilidade; ver se o nosso `watch` tem a mesma brecha.
+- `larpcity` `d5cb16a4b` e `2c2f3ef37`: duas paradas do próprio jogo em sessões longas (lista de texturas cheia; carga que demora). Não é o lugar da nossa S44. Serve
+  para o "indefinidamente".
+
+- `nomesh`, `research/mesh-mixed-prep` (`a04ff0f9c`, 27/12): o preparo dos registros das malhas de até cinco chamadas numa conta só. Numa RX 570 de 4 GB (relato #350) junta 8.700 de ~11.000 contas por quadro.
+  Aqui essa parte custa ~3,8 ms dos 74 da loja (S54), então o teto do ganho é uns 2 a 3 ms. **Atenção:** nesse mesmo caminho a versão deles mostrou triângulos estourados numa RX 570 de 8 GB (#348) e em RX 5000, e uma RX 5500 XT ficou
+  boa ao voltar às contas uma a uma (#354). Se portar, provar imagem igual antes.
+- `LumeGX` `bbba78aab`: a nossa proteção de escrita decide "é memória do jogo" pelas primeiras páginas do trecho, como a deles; em teoria também pode pegar memória do Windows. Nunca vista aqui. Correção
+  pequena, boa para o "indefinidamente".
+
+**Comparação com placa igual (relatos do `nomesh`):** RX 570 de 4 GB, 432x240 para 1280x720: 5 fps (placa 166 ms). RX 570 de 8 GB "com ajustes": 14 fps reais, com a geometria estourada. RX 580 de 8 GB aqui: 17 a 18 reais, 30 na tela.
+
+**Lido e não serve agora:** `nomesh` `a093c23f5` (espera de sinalização que não acaba se o jogo volta o valor): a nossa responde em vez de esperar, não trava ali. `1116a9a78` (deixar 224 MB livres na placa de 8 GB): já temos folga própria. `05cbe27ca` (ler por fora do cache do Windows): medido aqui, sem ganho (`VICTORY_DSTORAGE_IO=direct`).
+`4c57e10b3` (thread do jogo que gira esperando a vez): no nosso perfil da chegada, 0 de 882 amostras do código do jogo estão nesse laço. `LokesAMD` `5aa6194ab` (quadros a passos iguais
+contados de quando a placa os fez): o nosso `VICTORY_STEADY` já mostra num relógio próprio. `Larp-Navi`: quase tudo é para ondas de 32 (RDNA). Ray tracing, DLSS, launcher.
+
+## Revisão de 2026-12-30 (manhã): quatro endereços trazidos pelo usuário
+
+O histórico das quatro está em `D:\gtavilow-data\fontes.git` (repositório à parte, para não encher o C:), remotos `suspect`, `better`, `vodkacont` e `pengvin`.
+Ler com `git -C D:/gtavilow-data/fontes.git show <commit>`. Tudo GPL-3.0; nada foi baixado pronto nem executado.
+
+| Fonte | O que é | Para nós |
+|---|---|---|
+| `oak.radicle.garden`, `rad:z2K8f…Y3V3b` | é o **`pengvin`** que já temos, por outro servidor; `main` igual (0.3.3, 26/12), só patches novos da comunidade | Linux e Vulkan; sem uso direto |
+| `vodkacont`: codefloe.com/ClemEsBot1/vodka-continued | **o VODKA continua aqui** depois de sair do GitHub: 1.008 commits sobre a nossa cópia (v0.8.1 → 0.9.2 → 1.1.3, até 29/12). É a base que o `nomesh` segue | **a melhor das quatro**: leitura de arquivos e processador |
+| `better`: github.com/larp-more-better/larp-more-better | sai do `larp-frontier`; publica o código por versão (v0.9.1, 26/12) e um caderno do que tentou e não serviu (`docs/rea-cpu-handoff.md`, `docs/merge-instructions.md`) | o caderno poupa trabalho |
+| `suspect`: github.com/DKSus17/Suspect | lançador com dois motores: "Classic" (do `better` 0.8.1, só NVIDIA) e "Native" (do Darner Native) | o Native exige SM 6.6, mesh shaders e enhanced barriers: **não roda na RX 580**. Nada a portar por ora |
+
+**Portado agora, desligado, a medir (S14):**
+
+1. **`VICTORY_DSTORAGE_SHIELD=1`** (`vodkacont` `68313d9646`, `871134b4bb`; ideia de disc0veryHL): os dois primeiros leitores ficam na prioridade mais alta durante o pedido
+   inteiro, com teto de 60 ms a cada 100 para os dois juntos, sem contar o disco. O nosso `PRIORITY=read` subia só a leitura, um degrau, e não mudou nada; na chegada o
+   pedido perde tempo é na vez no processador. Lá: 16 % menos textura atrasada por quilômetro a 180 km/h, mesmo fps, ligado por padrão.
+2. **`VICTORY_INFLATE=libdeflate`** (`larp-deflate`, nas três; o registro do VODKA fala em três vezes o zlib-rs): descompactar é 10,8 dos 13,4 s de processador da leitura
+   na chegada. O fonte (MIT, versão 1.27) entrou em `third-party/libdeflate-1.27`, só a metade que descompacta; os 17 arquivos têm o mesmo hash do repositório oficial.
+
+**Medido em 30/12:** o 1 não ajuda no ensaio (leitores cheios por 11,8 a 12,4 s contra 11,4 a 12,1 sem ele, e as esperas crescem); o 2 dá 17 % menos processador nos nossos pedidos
+(9,01 s contra 10,87), não três vezes, e no ensaio 10,4 a 10,7 s. Também visto: o `shown_already` do VODKA (não mexer na página que já está no lugar pedido) não serve aqui, porque
+só 200 de 1,3 milhão de páginas já estavam; saiu do código.
+
+**Confirma o que já temos:** `e06be485a9` é o nosso `VICTORY_DSTORAGE_OLDEST=1` (mais antigo primeiro nas dezesseis filas): lá, 30 % menos textura atrasada no centro e 34 % na estrada.
+A diferença: lá a fila das leituras avulsas passa na frente quando o jogo está perguntando por ela; aqui ela reveza com as dezesseis.
+
+**Candidatas, por ordem:**
+
+- `vodkacont` `apps/larp/src/subrender.rs` (7.150 linhas; do LarpCeption, da REA): o jogo grava o quadro em 5 threads; com 6 (o que eles usam em 12 threads) e as fases
+  mais longas primeiro. Só serve onde o processador é o limite; mexe em endereços do jogo (a política permite deslocamentos por build). Grande: medir antes quanto do nosso quadro é isso.
+- `d16acabf8f`: um `Sleep(0)` do jogo no meio de uma tarefa de gravação devolve a vez (lá 1,5 ms por quadro). `34f5be7550`: laço de `clwb` do jogo, sem uso no PC (0,27 ms).
+- Uns 50 cortes pequenos no processador, de Ibn_razzi (24 a 26/12): olhar só os que tocarem uma função que apareça no nosso perfil.
+
+**Não refazer (medido por eles, `better`):** fila de tarefas longas ordenada até o fim (trava as 8 threads), `prefetch` e atalhos em `draw.rs` (dentro do ruído), espera girando em vez de
+dormir, páginas de 2 MB (exigem privilégio do Windows). E um aviso já atendido aqui: multiplicar e somar numa instrução só onde o console arredonda duas vezes dá manchas pretas na pele; o nosso tradutor separa.

@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod audit;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -65,6 +66,8 @@ pub(crate) struct Staging {
     shape: crate::texstore::Shape,
     memory: *const u8,
     last: Mutex<Last>,
+    /// How the memory detiled last begins ([`beginning`]).
+    began: Mutex<Option<(u32, Digest)>>,
     /// Whether the staging buffer was detiled since a list's prelude last
     /// uploaded it, and whether one has uploaded it at all: a list's prelude
     /// records `CopyTextureRegion` at submission time (after `refresh()`)
@@ -661,8 +664,27 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// Textures of which the card makes all there is ([`card_made`]).
+static CARD_MADE: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// The card makes all of `resource`'s contents, from the list being recorded
+/// on: an upload another list recorded before and is submitted with after it
+/// would put title memory's bytes over them, and is left out
+/// ([`PreludeUpload::finish_refresh`]).
+pub(crate) fn card_made(resource: This) {
+    let mut set = CARD_MADE.lock().unwrap_or_else(|e| e.into_inner());
+    set.get_or_insert_with(Default::default).insert(resource as usize);
+}
+
+fn is_card_made(resource: usize) -> bool {
+    CARD_MADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
+    if let Some(set) = CARD_MADE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.remove(&resource);
+    }
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
@@ -712,6 +734,18 @@ thread_local! {
 fn once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
+}
+
+/// Bytes of [`beginning`].
+pub(crate) const BEGINNING: usize = 64 << 10;
+
+/// How a texture's memory begins: how many bytes of it, and their digest.
+/// The console's layout has the small levels first, so two textures of one
+/// description that begin alike are the same picture
+/// (`crate::descriptor::host::alike`).
+pub(crate) fn beginning(tiled: &[u8]) -> (u32, Digest) {
+    let bytes = &tiled[..tiled.len().min(BEGINNING)];
+    (bytes.len() as u32, digest(bytes))
 }
 
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
@@ -886,6 +920,9 @@ impl PreludeUpload {
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        if is_card_made(self.resource) {
+            return None;
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
@@ -893,6 +930,8 @@ impl PreludeUpload {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
+        #[cfg(feature = "diagnostics")]
+        crate::host::seen::uploaded(self.staging.memory(), if first_upload { "first" } else { "again" });
         // A host copy that took the place of one with fewer levels: the slots
         // that show that one are made again once this upload has run.
         if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
@@ -1252,6 +1291,10 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        let began = *self.began.lock().unwrap_or_else(|e| e.into_inner());
+        *self.holds.began.lock().unwrap_or_else(|e| e.into_inner()) = began;
+        let levels = u32::MAX.checked_shl(self.first).unwrap_or(0);
+        self.holds.ever.fetch_or(levels, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The title memory a refresh reads.
@@ -1275,6 +1318,9 @@ impl Staging {
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
+        if read != 0 {
+            crate::cool::read(self.memory as usize, read);
+        }
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         read
     }
@@ -1537,6 +1583,7 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        *self.began.lock().unwrap_or_else(|e| e.into_inner()) = Some(beginning(tiled));
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -1595,6 +1642,18 @@ pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
+    }
+}
+
+/// What the staging buffer of `resource`, if it has one, was filled from is
+/// forgotten: its next refresh detiles and uploads anew ([`audit`]).
+pub(crate) fn forget_filling(resource: usize) {
+    let staging = {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref().and_then(|map| map.get(&resource).cloned())
+    };
+    if let Some(staging) = staging {
+        staging.forget();
     }
 }
 
@@ -1978,6 +2037,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         shape: desc.shape(),
         memory,
         last: Mutex::default(),
+        began: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),

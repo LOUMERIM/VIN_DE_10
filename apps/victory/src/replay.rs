@@ -124,6 +124,11 @@ pub(crate) struct Replay {
     /// With --diverge and --diverge-picture: only these lists (`3..7`).
     #[arg(long)]
     lists: Option<String>,
+    /// With --diverge and one list in --lists (--commands: a stretch of it):
+    /// run it that often and say what every run leaves in these resources
+    /// other than the first (`812,813`).
+    #[arg(long)]
+    diverge_in: Option<String>,
     /// With --diverge: the most commands named of one list.
     #[arg(long, default_value_t = 4)]
     roots: u32,
@@ -421,6 +426,14 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             return player
                 .diverge_picture(&search, commands, r.step, &mut |line| println!("{line}"));
         }
+        if let Some(text) = &r.diverge_in {
+            let of: Vec<u32> = text.split(',').map(|id| id.trim().parse().with_context(|| format!("--diverge-in {text}"))).collect::<Result<_>>()?;
+            let commands = match &r.commands {
+                Some(text) => Some(range(text).with_context(|| format!("--commands {text}"))?),
+                None => None,
+            };
+            return player.again(&search, commands, &of, &mut |line| println!("{line}"));
+        }
         return player.diverge(&search, &mut |line| println!("{line}"));
     }
     let reports = play::replay(&r.folder, &options)?;
@@ -465,8 +478,13 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    // As for the card of this PC, which a run of the title asks the same way.
+    // (Always as for an RDNA card: the frame came out black on the RX 580.)
+    let card = victory_shader::emit::host::adapter_report().map_err(anyhow::Error::msg)?;
+    victory_shader::emit::set_host_max_wave(card.wave_lanes_max);
+    victory_shader::emit::set_host_min_wave(card.wave_lanes_min);
+    victory_shader::emit::set_host_rdna(card.vendor_id == 0x1002 && card.wave_lanes_min == 32 && card.wave_lanes_max == 64);
+    victory_shader::emit::set_host_barycentrics(card.barycentrics);
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();

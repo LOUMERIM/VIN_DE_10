@@ -124,6 +124,7 @@ struct Stood<W: Work>(Instant, Option<W::Ask>);
 #[cfg(feature = "diagnostics")]
 impl<W: Work> Drop for Stood<W> {
     fn drop(&mut self) {
+        victory_core::stall::empty(false);
         W::stood(self.1.as_ref(), self.0.elapsed().as_micros() as u64);
     }
 }
@@ -293,6 +294,8 @@ impl<W: Work> Lane<W> {
                     let (began, stands) = (Instant::now(), state.items.front().and_then(|e| e.what.ask()));
                     #[cfg(feature = "diagnostics")]
                     let _stood = Stood::<W>(began, (!state.items.is_empty()).then_some(stands).flatten());
+                    #[cfg(feature = "diagnostics")]
+                    victory_core::stall::empty(state.items.is_empty());
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
@@ -663,7 +666,10 @@ impl Work for Job {
                     3
                 }
             }
-            Some(Ask::Value(_)) => 4,
+            Some(Ask::Value(wait)) => {
+                victory_core::stall::stood(wait.address(), us);
+                4
+            }
             Some(Ask::Wait(..) | Ask::Landed(_)) => 5,
         };
         STOOD[what].fetch_add(us, Relaxed);

@@ -1,9 +1,75 @@
 # Estado atual
 
-_Atualizado em 2026-12-22, 23:30 (D-081 a D-083: 20 fps parado, 40 min com movimento sem queda; v0.3.0 do VIN_DE_10 sai disto)._
+> **30/12, 20:40: 30 na tela pela geração de quadros, com 14 a 19 reais; falta fechar os vãos.** Hoje: `VICTORY_STEADY_FILL=12` baixa as paradas da chegada à loja
+> para 0,4 a 1,8 s; leitores de arquivo com prioridade baixa ficam fora (D-110); nos quadros gerados, faixas pretas (S60, vista no jogo) e sombra parada (S62) e rosto que vira (S63) e pontilhado e listras (S64), só
+> nos quadros guardados) consertadas (D-111). As passadas da noite saíram limpas, placa certa. **De manhã (31/12, das 7 às 20 h):** `bash $TEMP/go27.sh` roda `rdf1-k`
+> e `rdf2-k` (4 leitores em prioridade normal, next241; regra na SUSPEITAS, 30/12 20:03) e `rdf3-k`, que guarda quadros das mãos (S61) em `mvfg\k3`. As três estão
+> no plano com `# HOLD`. Faltam ainda: `target\diag` do usuário, o login dele no GitHub e a escolha da versão (v0.4.0 ou v0.3.1).
 
-**Agora:** otimizar rumo aos 30 fps sem mexer em pedestres e trânsito; a estabilidade (troca de região, S14) vem depois dos 30
-travados (ordem do usuário, 22/12). Suspeitas e passos em [SUSPEITAS.md](SUSPEITAS.md).
+> **28/12, 18:55: resultado das três rodadas da next214 (otimizada da `87c2dae68`).** Sem trava, placa certa. **O conserto do cabelo (D-101) não resolve no jogo:**
+> 7 estouros com ele e 7 sem. **Quadros reais: 19,2 na cela e no corredor, 12,7 na chegada à loja, 15,5 na loja:** os 20 não estão seguros. O que falta
+> para a meta: tirar ~15 ms da thread que envia na loja e o buraco da chegada (S14).
+
+> **28/12, 17:46: meta nova do usuário (D-105): 20 quadros reais estáveis e 30 na tela pela geração de quadros (`VICTORY_STEADY=30`), com folga e
+> extremamente estável.** Os 30 reais saem da frente. Cota da semana dividida por dia: parar em 73 % (28/12), 86 % (29/12) e 99 % (30/12). Atenção: as
+> passadas de hoje (`al7-k` a `al9-k`, versão rápida, com gravação de tela e medidores) fizeram **14 a 15 reais**, não 20; o número certo da versão
+> otimizada sem medidor sai da `fp1-k` (next214). A geração fica para a parte do dia em que o usuário pode reiniciar.
+
+> **28/12, 10:25: parado a pedido do usuário.** Sol vermelho da loja: causa provada e consertada (D-102; 0 em 4 passadas de 25 min). Sala que some por um
+> quadro (S38): conserto provável (D-104; 0 em duas passadas da versão nova, 4 em duas da antiga). Sobra um triângulo de parede por um quadro, 1 vez em ~22
+> min de loja. A placa não travou em nenhuma passada. Build: next213. Falta: a prova do cabelo no jogo (S51), a passada de 40 min da versão
+> otimizada, trocar a `target\diag` do usuário, e o login dele no GitHub para enviar. Onde retomar: o começo do `HANDOFF.md`.
+
+> **28/12, 06:20: o cabelo da Lúcia que estoura (S51) tem causa e conserto** (commit local `7888251d3`, next203): o cálculo do cabelo de um personagem
+> lia o trecho que o de outro estava gravando; agora lê de uma cópia (D-101). Provado no quadro gravado (199 de 199 repetições diferentes; 0 de 59 com
+> espera), **falta a prova no jogo** (régua: 5 estouros em 442 s sem ele). O `play.ps1` passou para os ajustes em que a trava foi provada resolvida
+> (D-100). Na cela, 0 defeitos de um quadro em ~2.100 quadros parados fora o cabelo. Braço do guarda (S46): 4 passadas certas de 5.
+> A next203 também mexe em quem mostra as vagas (`VICTORY_SHOW_AT_LANDING`): só roda com o usuário podendo reiniciar.
+
+> **28/12, 04:35: três defeitos de imagem com causa e conserto** (next197). Malhas em facetas (S47): cortina lisa no jogo (D-097). Cena preta na
+> primeira rodada depois de uma versão nova (S49): a tabela de luz desenhada uma vez só se perdia; provado com o cache da placa vazio (D-098). Braço
+> do guarda colorido (S46): a textura das pinturas do personagem mostrava bytes de outra (D-099); contar 5 passadas certas antes de dar por
+> resolvido (1 até aqui). Falta o mesmo de antes: a prova da trava nos ajustes do `play.ps1`, com o usuário podendo reiniciar.
+
+> **28/12, 03:20: a trava da placa não voltou em 120 minutos de jogo** (`due1`, `lim2`, `lim3`: 114 mil quadros, placa certa antes e depois), com
+> os blocos de textura ligados (D-095 e D-096, commit `d350af22b`). **Falta provar nos ajustes do `play.ps1`**, que usa os blocos desligados: só
+> quando o usuário puder reiniciar o PC. A repetição do quadro gravado voltou a servir (54,5 dB). As malhas em facetas (S47) têm causa e conserto
+> no tradutor (versão 7): 105 programas interpolavam a normal como um valor só por triângulo; provado na repetição, falta ver no jogo.
+
+> **27/12, 18:37: a placa ainda trava em jogo normal com todas as proteções** (`pcb1-k` 18:23 e `pca2-k` 18:26; voltou sozinha nas duas, placa
+> certa). As travas com proteção param todas no mesmo envio (tipo C na `SUSPEITAS.md`): outra causa, aberta. As duas brechas de 26/12 não eram
+> o resto. Próximo: `nwr1..4` (next180, `VICTORY_WAIT_RESIDENT=1`, `VICTORY_BURY_LAG=24`), com fotos do corredor para a S46. **Nada roda até o
+> usuário dizer se a placa pode ficar presa hoje.** Commit local `a92bba5cb`. Onde retomar: o começo do `HANDOFF.md`.
+
+> **26/12, 21:08:** a prioridade é a trava da placa (S42). Causa principal achada e protegida (D-094, commit `d117dc891`, só neste PC): o aviso
+> adiantado deixava o jogo trocar descritores que a placa ainda lia. Sobra uma trava rara (1 em 9 com o provocador); duas brechas lidas no código
+> estão com o conserto escrito, por provar. A v0.3.0 publicada tem a causa sem a proteção. Onde retomar: o começo do `HANDOFF.md`.
+
+> **25/12, 03:00:** a geração de quadros rodou no jogo e segura 30 por segundo na tela do corredor à loja (`std5-k`, 17 min), a partir de 16
+> a 22 reais. A espera das texturas na chegada ao escritório foi resolvida (`VICTORY_TEXTURE_POOL=1`); sobra a falta de RAM. A placa travou
+> às 01:58 (S42) e espera o PC ser desligado e ligado. Onde retomar: o começo do `HANDOFF.md`.
+
+> **24/12, 20:20:** a geração de quadros está no programa atrás de `VICTORY_STEADY=30` e segura 30 por segundo num ensaio sem o jogo (de
+> 19,94 e de 12,16 quadros por segundo). **Ainda não rodou no jogo:** a placa voltou a errar pixels (S43) e espera o usuário reiniciar o driver
+> ou o PC. Onde retomar: o começo do `HANDOFF.md`.
+
+> **24/12, 11:50:** os personagens que estouravam na loja estão consertados e provados (D-092). As malhas custam 4,9 ms a menos de placa
+> (`VICTORY_MESH_BY_ELEMENT`, imagem por conferir). A placa errou pixels das 10:55 às 12:57 (S43) e
+> voltou ao normal com o PC desligado e ligado. Onde retomar: o começo do `HANDOFF.md`.
+
+> **24/12, 07:00:** parado a pedido do usuário. A cela não pisca mais (S38, provado, falta enviar); na loja o motivo dos polígonos
+> foi achado e o conserto ainda não foi escrito. Onde retomar: o começo do `HANDOFF.md`.
+
+> **23/12, 19:36:** parado pelo limite de uso no meio da S38/S39 (pedaços que somem por um quadro). Onde retomar:
+> o começo do `HANDOFF.md`. O que abaixo diz "parado a pedido do usuário" é de antes.
+
+_Atualizado em 2026-12-23, 15:55 (D-084 a D-086: 20,5–21 fps parado, ~18 andando; D-087 e D-088: texturas pretas e polígonos de lixo; v0.3.0 do VIN_DE_10 publicada em 23/12, 00:10, sem nenhuma delas)._
+
+**Agora:** parado a pedido do usuário (23/12, 15:55), que vai usar o PC. O buraco no rosto (S35b) tem causa e correção
+(`VICTORY_COPY_RECORDS=1`, fora do perfil até medir o custo); os polígonos de lixo e os quadros pretos (S35a, S36) seguem abertos, com
+uma correção escrita e ainda não rodada (`VICTORY_SLOTS_LATER=1`). Depois disso, rumo aos 30 fps, sem mexer em pedestres e trânsito; a
+estabilidade (troca de região, S14) vem depois dos 30 travados. Como retomar: [HANDOFF.md](HANDOFF.md), primeira seção. Suspeitas e
+passos em [SUSPEITAS.md](SUSPEITAS.md).
 
 **Branch de trabalho:** `fase/1-unificacao`. Build diag atual: o da ponta (item 69), tradutor versão 5, chave padrão aquecida em 08/12.
 **Fases:** 0 fechada (repo privado no ar: LOUMERIM/ViLowka) · 1 em boa parte feita · 2 com a telemetria pronta ·

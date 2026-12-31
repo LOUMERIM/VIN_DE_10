@@ -131,6 +131,24 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
     unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
 }
 
+/// A copy of the title's of `n` bytes to `at`, noted before it is done and
+/// after ([`crate::watch::records`]).
+struct Noted(usize, usize);
+
+impl Noted {
+    fn new(at: usize, n: usize) -> Noted {
+        crate::watch::records::title(at, n);
+        crate::watch::since::copied(at, n);
+        Noted(at, n)
+    }
+}
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        crate::watch::records::title(self.0, self.1);
+    }
+}
+
 /// # Safety
 /// `real` copies as `memcpy` (or `memmove`) does, `to`, `from` and `n` are
 /// the title's.
@@ -138,6 +156,7 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
 unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8 {
     // SAFETY: the host's function, noted by `import` before the title ran.
     let real: Copy = unsafe { std::mem::transmute(real) };
+    let _noted = Noted::new(to as usize, n);
     if n == 0 || !crate::watch::guards_any(to as usize, n) || !copies_on() || overlap(to as usize, from as usize, n) {
         // SAFETY: by the caller.
         return unsafe { real(to, from, n) };
@@ -157,6 +176,7 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
 unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u8 {
     // SAFETY: as in `copied`.
     let real: Set = unsafe { std::mem::transmute(REAL[2].load(Relaxed)) };
+    let _noted = Noted::new(to as usize, n);
     if n == 0 || !crate::watch::guards_any(to as usize, n) || !copies_on() {
         // SAFETY: the title's, as it asked for it.
         return unsafe { real(to, byte, n) };
@@ -179,6 +199,7 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
 /// # Safety
 /// `[from, from + n)` and `[to, to + n)` are the title's.
 pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
+    let _noted = Noted::new(to as usize, n);
     // SAFETY: by the caller.
     unsafe {
         let there = || std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);
@@ -206,7 +227,8 @@ fn overlap(to: usize, from: usize, n: usize) -> bool {
 /// address to write at, the title's or ours.
 ///
 /// What is there already (`same`, of a part in one guarded block) is not
-/// written.
+/// written, but where shaders write what stays on the card: that holds
+/// something else there.
 fn in_pieces(to: usize, n: usize, same: impl Fn(usize, usize, usize) -> bool, put: impl Fn(usize, usize, usize)) {
     const BLOCK: usize = crate::watch::PAGE;
     add(0);
@@ -215,12 +237,12 @@ fn in_pieces(to: usize, n: usize, same: impl Fn(usize, usize, usize) -> bool, pu
         let at = to + offset;
         let len = (BLOCK - at % BLOCK).min(n - offset);
         if crate::watch::guards_any(at, len) {
-            if same(at, offset, len) {
+            if !crate::watch::shaders_stay(at / BLOCK) && same(at, offset, len) {
                 add(7);
                 offset += len;
                 continue;
             }
-            match crate::watch::put_beside(at / BLOCK, 1, |delta| put(at.wrapping_add(delta), offset, len)) {
+            match crate::watch::put_beside(at, len, 1, |delta| put(at.wrapping_add(delta), offset, len)) {
                 Beside::Done => {
                     add(1);
                     offset += len;
@@ -379,6 +401,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         add(4);
         return false;
     }
+    crate::watch::since::wrote(store.at, store.size);
     // SAFETY: a guarded block's, which can be read.
     if let Some((same, flags)) = unsafe { store.same(context) } {
         learn(rip, same, store.can_look(&code));
@@ -397,7 +420,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         return false;
     }
     let mut done = false;
-    let put = crate::watch::put_beside(store.at / BLOCK, A_STORE, |delta| {
+    let put = crate::watch::put_beside(store.at, store.size, A_STORE, |delta| {
         // SAFETY: the bytes the title is storing to, at our view of them.
         done = unsafe { store.run(context, store.at.wrapping_add(delta)) };
     });

@@ -19,7 +19,11 @@
 //! such draws once, at the world's first frame, and behind a world's worth of
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
 //! its end (run textures-d2, the first after a new translation; Belobug
-//! 18e57db8 found the same).
+//! 18e57db8 found the same). It came back with [`low_memory`] (run fac1-k,
+//! 2026-12-28, black but for lamps and windows): such a pass takes over a
+//! second to make, so it stood behind two others that took minutes. The
+//! workers for passes over the screen are not held to that limit, and make
+//! those an earlier run drew with while the title loads, before it asks.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -41,9 +45,27 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
-    /// A pass over the screen ([`GraphicsState::screen_pass`]).
+    /// A pass over the screen ([`GraphicsState::screen_pass`]), or a
+    /// dispatch as easily lost for good ([`DECORATION_DISPATCHES`]).
     screen: bool,
 }
+
+/// The dispatches that end the title's decoration bake (what is printed on
+/// skin and clothes, `crate::draw` `BAKE_PIXEL_SHADERS`), by the first 16 hex
+/// digits of their shader's hash: they widen what was drawn, copy it and
+/// compress it into the texture the character keeps. The title runs them once
+/// a character; one dropped leaves in that texture whatever its memory held
+/// (run fac1-k dropped the BC3 one, its compile not done within the half
+/// second of all dispatches). So they have the workers and the budget of the
+/// passes over the screen.
+const DECORATION_DISPATCHES: [&str; 6] = [
+    "95988cc1e16f1d89", // CS_CompressBC3Mip0
+    "4e296b1885c37b29", // CS_CompressBC1Mip0
+    "542cf11d9113c8ad", // CS_CompressBC1Mip0Fast
+    "ba2ea928faffd2b0", // CS_CompressBC7Mip0
+    "6c4160eab4a573bb", // CS_DecorationDilate
+    "dc33a831d92addd1", // CS_DecorationCopy
+];
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
@@ -60,7 +82,10 @@ impl Pending {
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         Pending {
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            screen: match &graphics {
+                Some(g) => g.screen_pass(),
+                None => shaders.iter().any(|s| DECORATION_DISPATCHES.contains(&s.hash.as_str())),
+            },
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -437,7 +462,11 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
-/// Waits for `p` while frame `frame` has budget left.
+/// Waits for `p` while frame `frame` has budget left. In every frame, for the
+/// same ones too: waited for once only, a first run with the driver's cache
+/// empty went at 16 fps instead of 3.7, but black for two and a half minutes
+/// where it was whole within that time (runs cold1-k and cold2-k, 2026-12-28):
+/// the workers get the processor while the title's threads wait.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
@@ -541,7 +570,9 @@ fn slow_limit_of(workers: usize) -> usize {
 /// started early (`VICTORY_PIPELINE_LOW_MEMORY=1`; off by default). Those
 /// keep their place ahead of the early ones and take the next free slot,
 /// and quick ones go on beside them while they wait; a pipeline asked for
-/// can then wait behind a long one that is being made. For runs short of
+/// can then wait behind a long one that is being made, but for a pass over
+/// the screen: the [`SCREEN_WORKERS`] make those whatever else goes on. For
+/// runs short of
 /// memory: each long driver compile holds hundreds of MB while it runs, and
 /// unbounded, first uses could start one on every worker (issue #56). Known
 /// is all there is to go on: a pipeline the library holds is counted too.
@@ -560,6 +591,10 @@ struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
+    /// Passes over the screen an earlier run drew with, and those of them
+    /// known to take long: what the title fills once must be there by then.
+    early_screen: VecDeque<Arc<Pending>>,
+    slow_early_screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -577,6 +612,8 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            early_screen: VecDeque::new(),
+            slow_early_screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -613,8 +650,10 @@ impl Queue {
             (true, true, true) => &mut self.slow_screen,
             (true, false, false) => &mut self.requested,
             (true, false, true) => &mut self.slow_requested,
-            (false, _, true) => &mut self.slow,
-            (false, _, false) => &mut self.early,
+            (false, true, false) => &mut self.early_screen,
+            (false, true, true) => &mut self.slow_early_screen,
+            (false, false, true) => &mut self.slow,
+            (false, false, false) => &mut self.early,
         };
         list.push_back(p.clone());
         Some(prev == NOT_QUEUED)
@@ -623,7 +662,8 @@ impl Queue {
     /// The next pipeline to make: passes over the screen, then requested
     /// ones, then early ones; of each, one known to take long only while
     /// fewer than `slow_limit` such are being made. Workers that make passes
-    /// over the screen alone (`screens_only`) take nothing else.
+    /// over the screen alone (`screens_only`) take nothing else, and take
+    /// long ones too without counting them ([`SCREEN_WORKERS`] at most).
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // An entry can have been promoted and claimed already: an early one
         // is then in a requested list too.
@@ -633,9 +673,12 @@ impl Queue {
         let free = self.slow_now < slow_limit;
         let mut slow = false;
         let mut p = self.screen.pop_front();
-        if p.is_none() && free {
+        if p.is_none() && (free || screens_only) {
             p = unclaimed(&mut self.slow_screen, REQUESTED);
-            slow = p.is_some();
+            slow = p.is_some() && !screens_only;
+        }
+        if p.is_none() && screens_only {
+            p = unclaimed(&mut self.early_screen, EARLY).or_else(|| unclaimed(&mut self.slow_early_screen, EARLY));
         }
         if p.is_none() && !screens_only {
             p = self.requested.pop_front();
@@ -644,10 +687,10 @@ impl Queue {
                 slow = p.is_some();
             }
             if p.is_none() {
-                p = unclaimed(&mut self.early, EARLY);
+                p = unclaimed(&mut self.early_screen, EARLY).or_else(|| unclaimed(&mut self.early, EARLY));
             }
             if p.is_none() && free {
-                p = unclaimed(&mut self.slow, EARLY);
+                p = unclaimed(&mut self.slow_early_screen, EARLY).or_else(|| unclaimed(&mut self.slow, EARLY));
                 slow = p.is_some();
             }
         }
@@ -846,7 +889,6 @@ mod low_memory_tests {
         assert!(pops(&mut queue, false, 1, &quick_use));
         assert!(pops(&mut queue, false, 1, &quick_early));
         assert!(queue.pop(false, 1).is_none());
-        assert!(queue.pop(true, 1).is_none());
         for quick in [&quick_use, &quick_early] {
             assert!(!quick.was_slow.load(Ordering::Relaxed));
             finish(&mut queue, quick);
@@ -891,22 +933,46 @@ mod low_memory_tests {
         assert_eq!(queue.slow_now, 0);
     }
 
-    /// Workers that make passes over the screen alone take a long one too
-    /// once a slot is free, and still nothing else.
+    /// Workers that make passes over the screen alone take a long one with
+    /// every slot held, hold none themselves, and still take nothing else.
     #[test]
-    fn screen_workers_wait_for_a_slot_too() {
+    fn screen_workers_wait_for_no_slot() {
         let (held, screen, world) = (job(false), job(true), job(false));
         let mut queue = Queue::new();
         assert_eq!(queue.push_in(&held, REQUESTED, true, true), Some(true));
         assert!(pops(&mut queue, false, 1, &held));
         assert_eq!(queue.push_in(&screen, REQUESTED, true, true), Some(true));
         assert_eq!(queue.push_in(&world, REQUESTED, true, true), Some(true));
-        assert!(queue.pop(true, 1).is_none());
-        finish(&mut queue, &held);
+        assert!(queue.pop(false, 1).is_none());
         assert!(pops(&mut queue, true, 1, &screen));
+        assert!(!screen.was_slow.load(Ordering::Relaxed));
+        assert_eq!(queue.slow_now, 1);
         finish(&mut queue, &screen);
         assert!(queue.pop(true, 1).is_none());
+        assert!(queue.pop(false, 1).is_none());
+        finish(&mut queue, &held);
         assert!(pops(&mut queue, false, 1, &world));
+    }
+
+    /// While the title loads, the passes over the screen an earlier run drew
+    /// with go before the other early ones, long ones by their own workers;
+    /// one that is asked for meanwhile is made once.
+    #[test]
+    fn early_passes_over_the_screen_go_before_the_other_early_ones() {
+        let (world, quick, long, asked) = (job(false), job(true), job(true), job(true));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_in(&world, EARLY, false, true), Some(true));
+        assert_eq!(queue.push_in(&long, EARLY, true, true), Some(true));
+        assert_eq!(queue.push_in(&asked, EARLY, true, true), Some(true));
+        assert_eq!(queue.push_in(&quick, EARLY, false, true), Some(true));
+        assert!(pops(&mut queue, false, 0, &quick));
+        assert!(pops(&mut queue, false, 0, &world));
+        assert!(queue.pop(false, 0).is_none());
+        assert_eq!(queue.push_in(&asked, REQUESTED, true, true), Some(false));
+        assert!(pops(&mut queue, true, 0, &asked));
+        assert!(pops(&mut queue, true, 0, &long));
+        assert!(queue.pop(true, 0).is_none());
+        assert_eq!(queue.slow_now, 0);
     }
 
     /// A cache hit: a pipeline made already is not queued at all, and one

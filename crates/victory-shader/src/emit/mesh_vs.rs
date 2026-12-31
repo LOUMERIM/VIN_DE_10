@@ -43,6 +43,39 @@ pub fn mesh_vs_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_MESH_VS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_MESH_BY_ELEMENT` (on by default; `0`: a vertex after the other,
+/// four dwords an element, written and read dword by dword, as before): a
+/// mesh program run as compute writes its vertices an output element after the
+/// other, all of a group's vertices of one side by side, of as many dwords as
+/// the element has columns, each vertex's element in one store. A wave's
+/// stores then fill whole cache lines where each lane's went to a line of its
+/// own (up to 84 a vertex): on a Polaris card a group of 20 elements goes from
+/// 0.90 to 0.24 us and its draw from 0.29 to 0.21 (`victory-gpu`'s
+/// `mesh_indirect::shape`). The values are the same.
+pub fn mesh_by_element() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_BY_ELEMENT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The dwords a vertex takes in the mesh output buffer.
+pub(crate) fn vertex_dwords(outputs: &[SigElement]) -> u32 {
+    if mesh_by_element() {
+        outputs.iter().map(|o| u32::from(o.cols)).sum()
+    } else {
+        4 * outputs.len() as u32
+    }
+}
+
+/// Where element `id` of a group's first vertex lies in the group's part of
+/// the mesh output buffer, and how far on that of the next vertex, in dwords.
+pub(crate) fn element_place(outputs: &[SigElement], id: usize, max_vertices: u32) -> (u32, u32) {
+    if mesh_by_element() {
+        (max_vertices * vertex_dwords(&outputs[..id]), u32::from(outputs[id].cols))
+    } else {
+        (4 * id as u32, vertex_dwords(outputs))
+    }
+}
+
 /// `VICTORY_MESH_VS_PART=<mask>:<value>` (hexadecimal; `!` first for the
 /// others): with [`mesh_vs_on`], only the mesh programs whose logged hash
 /// (the first 8 bytes of the container's BLAKE3) has `hash & mask == value`
@@ -96,17 +129,31 @@ pub(super) fn with_mesh_indices<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Writes the four-dword record elements `elements` of the raw buffer
-/// `t<register>` at byte `base` as outputs `first..`.
-fn copy_record(s: &mut Shader, register: u8, base: V, elements: &[SigElement], first: usize) {
+/// Writes the elements `elements` of the raw buffer `t<register>` as outputs
+/// `first..`, each found at the byte `at` gives for it.
+fn copy_record(
+    s: &mut Shader,
+    register: u8,
+    elements: &[SigElement],
+    first: usize,
+    mut at: impl FnMut(&mut Shader, usize) -> V,
+) {
     let e = s.entry;
     let i32t = s.t.i32;
     let h = s.mesh_in_handle(register);
+    let whole = mesh_by_element();
     for (k, el) in elements.iter().enumerate() {
+        let base = at(s, k);
+        let mut read = if whole { load(s, h, base, el.cols) } else { Vec::new() };
         for col in 0..el.cols {
-            let at = s.m.i32((k as u32 * 4 + u32::from(col)) * 4);
-            let off = s.m.bin(e, Bin::Add, base, at);
-            let x = load(s, h, off);
+            let x = if whole {
+                read[usize::from(col)]
+            } else {
+                let within = s.m.i32(u32::from(col) * 4);
+                let off = s.m.bin(e, Bin::Add, base, within);
+                read = load(s, h, off, 1);
+                read[0]
+            };
             let (suffix, x) = if el.comp == 9 {
                 (".f32", x)
             } else {
@@ -126,10 +173,10 @@ fn copy_record(s: &mut Shader, register: u8, base: V, elements: &[SigElement], f
     }
 }
 
-/// The dword at byte `off` of raw buffer `h`, as a float.
-fn load(s: &mut Shader, h: V, off: V) -> V {
+/// The `n` dwords (up to four) at byte `off` of raw buffer `h`, as floats.
+fn load(s: &mut Shader, h: V, off: V, n: u8) -> Vec<V> {
     let e = s.entry;
-    let (u, mask, al) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+    let (u, mask, al) = (s.m.undef(s.t.i32), s.m.i8((1 << n) - 1), s.m.i32(4));
     let r = s.op(
         e,
         "rawBufferLoad.f32",
@@ -138,15 +185,17 @@ fn load(s: &mut Shader, h: V, off: V) -> V {
         139,
         &[h, off, u, mask, al],
     );
-    s.m.extract(e, r, 0)
+    (0..u32::from(n)).map(|i| s.m.extract(e, r, i)).collect()
 }
 
 /// The vertex shader for a mesh program with these output and
 /// per-primitive elements (in signature order, as the program was lowered
 /// with) and record sizes in dwords; unindexed when `prims` is not empty.
+/// A group has `max_vertices` vertices.
 pub(crate) fn vertex_shader(
     outputs: &[SigElement],
     prims: &[SigElement],
+    max_vertices: u32,
     vertex_dwords: u32,
     primitive_dwords: u32,
 ) -> Vec<u8> {
@@ -174,12 +223,33 @@ pub(crate) fn vertex_shader(
         let four = s.m.i32(4);
         let at = s.m.bin(e, Bin::Mul, id, four);
         let h = s.mesh_in_handle(1);
-        let x = load(&mut s, h, at);
+        let x = load(&mut s, h, at, 1)[0];
         s.m.cast(e, Cast::Bitcast, x, i32t)
     };
-    let record = s.m.i32(vertex_dwords * 4);
-    let base = s.m.bin(e, Bin::Mul, vertex, record);
-    copy_record(&mut s, 0, base, outputs, 0);
+    // The vertex's group and its number in it, where a group's vertices lie
+    // element by element; else its number alone.
+    let (base, lane) = if mesh_by_element() {
+        let n = s.m.i32(max_vertices);
+        let (group, lane) = if max_vertices.is_power_of_two() {
+            let (shift, mask) = (s.m.i32(max_vertices.trailing_zeros()), s.m.i32(max_vertices - 1));
+            (s.m.bin(e, Bin::LShr, vertex, shift), s.m.bin(e, Bin::And, vertex, mask))
+        } else {
+            let group = s.m.bin(e, Bin::UDiv, vertex, n);
+            let before = s.m.bin(e, Bin::Mul, group, n);
+            (group, s.m.bin(e, Bin::Sub, vertex, before))
+        };
+        let part = s.m.i32(max_vertices * vertex_dwords * 4);
+        (Some(s.m.bin(e, Bin::Mul, group, part)), lane)
+    } else {
+        (None, vertex)
+    };
+    copy_record(&mut s, 0, outputs, 0, |s, k| {
+        let (first, pitch) = element_place(outputs, k, max_vertices);
+        let (first, pitch) = (s.m.i32(first * 4), s.m.i32(pitch * 4));
+        let mine = s.m.bin(e, Bin::Mul, lane, pitch);
+        let mine = s.m.bin(e, Bin::Add, mine, first);
+        base.map_or(mine, |base| s.m.bin(e, Bin::Add, base, mine))
+    });
     // Per-primitive outputs go in rows after the vertex outputs, constant.
     let first_row = outputs
         .iter()
@@ -201,7 +271,10 @@ pub(crate) fn vertex_shader(
         let primitive = s.m.bin(e, Bin::UDiv, id, three);
         let record = s.m.i32(primitive_dwords * 4);
         let base = s.m.bin(e, Bin::Mul, primitive, record);
-        copy_record(&mut s, 2, base, prims, outputs.len());
+        copy_record(&mut s, 2, prims, outputs.len(), |s, k| {
+            let at = s.m.i32(k as u32 * 16);
+            s.m.bin(e, Bin::Add, base, at)
+        });
     }
     let mut all: Vec<SigElement> = outputs.to_vec();
     all.append(&mut placed);

@@ -262,11 +262,16 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
 /// landing's and the records' up to 17 (timeline of 2026-12-20: 12 ms of a
 /// frame's chain were threads woken and not running yet). Their jobs are
 /// short; what they push aside is work ahead of the frame.
-/// (A/B-able with `VICTORY_AB=<s>,VICTORY_HELPERS_ABOVE`: 1 against 0.)
+/// (A/B-able with `VICTORY_AB=<s>,VICTORY_HELPERS_ABOVE`: 1 against 0;
+/// `VICTORY_HELPERS_ABOVE_2`: 2 against 1.)
 fn helpers_above() -> u32 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_HELPERS_ABOVE") {
         return u32::from(on);
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HELPERS_ABOVE_2") {
+        return 1 + u32::from(on);
     }
     static ABOVE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *ABOVE.get_or_init(|| {
@@ -405,7 +410,7 @@ fn ask(what: &str, from: u32) {
         unsafe { SetThreadPriority(GetCurrentThread(), priority_of(what, from)) };
     }
     #[cfg(feature = "diagnostics")]
-    if crate::ab::bit("VICTORY_HELPERS_ABOVE").is_some() || crate::ab::bit("VICTORY_LANE_PRIORITY_AB").is_some() {
+    if ["VICTORY_HELPERS_ABOVE", "VICTORY_HELPERS_ABOVE_2", "VICTORY_LANE_PRIORITY_AB"].iter().any(|n| crate::ab::bit(n).is_some()) {
         // SAFETY: our own thread; the handle stays open.
         let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
         if !thread.is_null() {
@@ -441,6 +446,45 @@ fn ask(what: &str, from: u32) {
     settle();
     if !fast.is_empty() {
         tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
+}
+
+thread_local! {
+    /// The priority this thread had before [`raise_this_list`].
+    static RAISED: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HEAP_LIST_ABOVE=1`: the thread that translates the list with the
+/// frame's pass over the heap runs above the normal priority until that list
+/// is closed ([`list_closed`]): the submitting thread stands at that list. Its
+/// textures took 18 ms on the clock and 7 of the processor's (2026-12-22).
+/// (A/B-able.)
+pub(crate) fn raise_this_list() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_LIST_ABOVE").is_some_and(|v| v == "1"));
+    #[cfg(feature = "diagnostics")]
+    let on = crate::ab::pick("VICTORY_HEAP_LIST_ABOVE").unwrap_or(on);
+    if !on || RAISED.get().is_some() {
+        return;
+    }
+    // SAFETY: plain calls on this thread's own handle.
+    unsafe {
+        let had = GetThreadPriority(GetCurrentThread());
+        if had < THREAD_PRIORITY_ABOVE_NORMAL {
+            RAISED.set(Some(had));
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+}
+
+/// A list was closed on this thread: it runs as it did before
+/// [`raise_this_list`].
+pub(crate) fn list_closed() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    if let Some(had) = RAISED.take() {
+        // SAFETY: a plain call on this thread's own handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), had) };
     }
 }
 

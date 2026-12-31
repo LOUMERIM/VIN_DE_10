@@ -374,6 +374,46 @@ pub fn track(
     Ok(out)
 }
 
+/// The descriptors that `programs` read of each table: per root parameter,
+/// a bit for each of the first 64, all of them set where the program computes
+/// the place in the table (or reads past the 64th). A table no program reads
+/// is not listed. `None` if one of the programs cannot be followed.
+pub fn table_reads(programs: &[crate::NativeProgram]) -> Option<Vec<(u8, u64)>> {
+    let mut reads = std::collections::BTreeMap::<u8, u64>::new();
+    for native in programs {
+        let p = crate::spill::build(native).ok()?;
+        let st = crate::structure::structure(&p).ok()?;
+        let found = track(&p, &native.layout, native.stage, Some(&st)).ok()?;
+        table_reads_of(&p, &native.layout, &found, &mut reads);
+    }
+    (!programs.is_empty()).then(|| reads.into_iter().collect())
+}
+
+/// [`table_reads`] of one program, followed.
+fn table_reads_of(
+    p: &Program,
+    layout: &[RootParam],
+    found: &Resources,
+    reads: &mut std::collections::BTreeMap<u8, u64>,
+) {
+    for &((block, inst), address) in &found.scalar {
+        let Some(param) = layout.get(address.param).filter(|param| param.root == RootType::Table) else {
+            continue;
+        };
+        // (A load writes the dwords it reads; anything else here is no load
+        // of a descriptor.)
+        let dwords = p.blocks[block].insts[inst].writes.len() as u32;
+        let last = address.offset.checked_add(dwords.max(1) * 4 - 1).map(|end| end / 32);
+        let bits = match last {
+            Some(last) if last < 64 && dwords > 0 && address.dynamic.is_none() => {
+                (address.offset / 32..=last).fold(0, |bits, k| bits | 1 << k)
+            }
+            _ => u64::MAX,
+        };
+        *reads.entry(param.slot).or_default() |= bits;
+    }
+}
+
 /// A dword after copy propagation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Term {
@@ -2588,6 +2628,21 @@ pub(crate) mod tests {
                 shift: 5,
             }]
         );
+        // Any descriptor of that table may be read.
+        let p = crate::ir::build(&code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(), false, 256).unwrap();
+        let reads = |layout: &[RootParam], found: &Resources| {
+            let mut reads = Default::default();
+            table_reads_of(&p, layout, found, &mut reads);
+            reads.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(reads(&[param(Constants, 6, 1), table], &indexed), [(7, u64::MAX)]);
+        // Of a load at a fixed place, the descriptors it covers.
+        let mut fixed = indexed.clone();
+        for (offset, bits) in [(0, 1), (48, 2), (56, 6), (63 * 32, 1 << 63), (64 * 32, u64::MAX), (u32::MAX - 3, u64::MAX)] {
+            fixed.scalar[0].1 = at(1, offset);
+            assert_eq!(reads(&[param(Constants, 6, 1), table], &fixed), [(7, bits)], "at {offset}");
+        }
+        assert_eq!(reads(&[param(Constants, 6, 1), param(ResourceHeap, 10, 1)], &fixed), []);
         let nonconstant = track_words(&code, &[param(Table, 6, 1), table], HwStage::Ms);
         assert!(nonconstant.root_indexed_views.is_empty());
     }

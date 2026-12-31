@@ -18,8 +18,9 @@
 //! The pass is HLSL compiled by the system's compiler, like the argument
 //! clamp ([`crate::indirect`]).
 //!
-//! shortcut: the buffer holds [`BYTES`] of output; records past it run
-//! empty. The pass runs in one thread, so very long record lists cost.
+//! shortcut: the buffer holds [`BYTES`] of output; the record that goes past
+//! it runs the groups that fit, those after it none. The pass runs in one
+//! thread, so very long record lists cost.
 //!
 //! Ported from avatarmanz/VIctory-7900XTX pull request 20 (`105c3e61`; Eduardo Bertozzi,
 //! "GPU: draw mesh pipelines without mesh shaders through the compute fallback (#3)", and
@@ -55,10 +56,10 @@ RWByteAddressBuffer args : register(u0);
 RWByteAddressBuffer count : register(u1);
 RWByteAddressBuffer commands : register(u2);
 // The list's budget words when `noting` (`HostList::budget`): the largest
-// group count asked for at 4, the groups asked at 8, the records that ran
-// empty (past the output's room) at 12, as the argument clamp notes them
+// group count asked for at 4, the groups asked at 8, the records that were
+// cut (past the output's room) at 12, as the argument clamp notes them
 // for mesh dispatches on the host; at 20 the program of a held call that
-// ran empty (`noting` from 2 on names it, its low 20 bits; the bits above
+// was cut (`noting` from 2 on names it, its low 20 bits; the bits above
 // say how often the least slice was doubled for this call's, and come back
 // with the doublings its groups wanted).
 RWByteAddressBuffer notes : register(u3);
@@ -81,11 +82,12 @@ void main() {
         largest = max(largest, g);
         asked += g;
         if (g > capacity - used) {
-            refused += g != 0 ? 1u : 0u;
+            refused++;
             while (doublings < 8 && (capacity << doublings) < g) {
                 doublings++;
             }
-            g = 0;
+            // The groups that fit: most of the object, not none of it.
+            g = capacity - used;
         }
         uint c = i * 40;
         commands.Store2(c, at(vertices, used * vertex_bytes));
@@ -392,7 +394,7 @@ pub(crate) fn one() -> bool {
 /// Mesh dispatches run as compute, held in runs (`crate::draw`'s
 /// `MeshRun`): `VICTORY_MESH_RUN=1` (off by default). The slice of output
 /// each call of a run gets (`VICTORY_MESH_RUN_SLICE_KB`, 4096 by default:
-/// its groups past it run empty, as past [`BYTES`] alone) and the most
+/// its groups past it do not run, as past [`BYTES`] alone) and the most
 /// calls a run holds (`VICTORY_MESH_RUN_MB`, 256 by default, of output in
 /// all, made once and shared by the lists).
 pub(crate) fn run() -> Option<(u64, usize)> {
@@ -411,16 +413,99 @@ pub(crate) fn run() -> Option<(u64, usize)> {
 
 /// The title's mesh pipelines held in runs, by a number of their own (from 2,
 /// for the conversion pass to tell back: [`record`]'s `program`), and those
-/// whose groups did not fit a run's slice once: their later calls run alone,
-/// with all of [`BYTES`] (`VICTORY_MESH_BIG=0`: never). An indirect call's
-/// groups are known only on the card, and one record a frame asked for up to
-/// ~520 groups of 44.5 KiB where a slice of 4 MiB holds 94: it ran empty, an
-/// object left out of the picture (2026-12-19). Its first call still does.
+/// whose groups did not fit a run's slice once: their later calls get a
+/// larger one (`VICTORY_MESH_BIG=0`: never). An indirect call's groups are
+/// known only on the card, and one record a frame asked for up to ~520 groups
+/// of 44.5 KiB where a slice of 4 MiB holds 94: it ran empty, an object left
+/// out of the picture (2026-12-19). Its first calls run the groups that fit,
+/// until the list tells what it wanted; which programs these are is kept from
+/// run to run ([`kept`]).
+#[derive(Default)]
 struct Programs {
     tags: std::collections::HashMap<usize, u32>,
-    pipelines: Vec<usize>,
-    /// How often a run's slice is doubled for its groups to fit.
+    /// By number: the pipeline, and its mesh shader's hash (0: not kept).
+    pipelines: Vec<(usize, u64)>,
+    /// How often a run's slice is doubled for its groups to fit: of the
+    /// pipelines asked about (0: not at all).
     big: std::collections::HashMap<usize, u32>,
+}
+
+impl Programs {
+    /// How often the least slice is doubled for `pipeline` (a live one), as
+    /// this run or an earlier one found.
+    fn doubled(&mut self, pipeline: usize) -> u32 {
+        *self.big.entry(pipeline).or_insert_with(|| {
+            let kept = kept();
+            if kept.is_empty() {
+                return 0;
+            }
+            let bytes = crate::pipeline::mesh_hash(pipeline as crate::object::This).and_then(|hash| kept.get(&hash).copied());
+            bytes.map_or(0, |bytes| doublings_for(bytes, run().map_or(1, |r| r.0)))
+        })
+    }
+}
+
+/// How often a slice of `least` bytes is doubled to hold `bytes`.
+fn doublings_for(bytes: u64, least: u64) -> u32 {
+    bytes.div_ceil(least.max(1)).max(1).next_power_of_two().ilog2()
+}
+
+/// The slices that earlier runs found programs to need, by the hash of the
+/// mesh shader: `mesh-rooms.txt` in the folder of the compiled pipelines, a
+/// line a program (the hash, the KiB), the largest one counting
+/// (`VICTORY_MESH_BIG_KEPT=0`: not kept). Without it every run lost such an
+/// object for the frames it takes the card to tell: 22 times in the first 16
+/// minutes of run stc2-k (2026-12-23), an object gone for a moment each.
+fn kept() -> &'static std::collections::HashMap<u64, u64> {
+    static KEPT: std::sync::OnceLock<std::collections::HashMap<u64, u64>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| {
+        let text = rooms_file().and_then(|file| std::fs::read_to_string(file).ok()).unwrap_or_default();
+        let kept = rooms(&text);
+        if !kept.is_empty() {
+            ANY_BIG.store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(programs = kept.len(), "mesh programs known from earlier runs to need a larger slice (VICTORY_MESH_BIG_KEPT)");
+        }
+        kept
+    })
+}
+
+/// The lines of [`kept`]'s file.
+fn rooms(text: &str) -> std::collections::HashMap<u64, u64> {
+    let mut kept = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let hash = words.next().and_then(|w| u64::from_str_radix(w, 16).ok());
+        let kib = words.next().and_then(|w| w.parse::<u64>().ok()).filter(|&n| n > 0 && n <= 1 << 20);
+        if let (Some(hash), Some(kib)) = (hash, kib) {
+            let bytes: &mut u64 = kept.entry(hash).or_default();
+            *bytes = (*bytes).max(kib << 10);
+        }
+    }
+    kept
+}
+
+/// Where [`kept`]'s lines are, if anything is kept.
+fn rooms_file() -> Option<std::path::PathBuf> {
+    if !big_on() || std::env::var("VICTORY_MESH_BIG_KEPT").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    Some(crate::pipeline::cache_folder()?.join("mesh-rooms.txt"))
+}
+
+/// Adds a program's line for the runs to come.
+fn keep_room(hash: u64, bytes: u64) {
+    use std::io::Write;
+    let Some(file) = rooms_file() else {
+        return;
+    };
+    let added = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(format!("{hash:016x} {}\n", bytes >> 10).as_bytes()));
+    if let Err(error) = added {
+        tracing::warn!(%error, "a mesh program's slice is not kept for the next run");
+    }
 }
 
 /// The bits of [`record`]'s `program` that are a program's number; above them
@@ -451,11 +536,7 @@ pub(crate) fn own_slices() -> bool {
 /// one's are known on the card only). `None`: no slice holds them.
 pub(crate) fn slice_for(pipeline: usize, least: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
     let most = big_slice()?.max(least);
-    let known = if ANY_BIG.load(std::sync::atomic::Ordering::Relaxed) {
-        programs(|p| p.big.get(&pipeline).copied().unwrap_or(0))
-    } else {
-        0
-    };
+    let known = if any_big() { programs(|p| p.doubled(pipeline)) } else { 0 };
     (known..=16).map(|d| (least << d).min(most)).find(|&s| fits(s) || s == most).filter(|&s| fits(s))
 }
 
@@ -489,8 +570,14 @@ pub(crate) fn big_slice() -> Option<u64> {
 /// shared buffer already grows to 256 MiB for the largest runs.
 pub(crate) const BIG_RUN_BYTES: u64 = 192 << 20;
 
-/// Whether [`Programs::big`] has any: most calls look no further.
+/// Whether [`Programs::big`] has any, or [`kept`]: most calls look no further.
 static ANY_BIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn any_big() -> bool {
+    // (Read before the first question.)
+    let _ = kept();
+    ANY_BIG.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 fn big_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -518,7 +605,7 @@ pub(crate) fn flip_on() -> bool {
 
 fn programs<T>(f: impl FnOnce(&mut Programs) -> T) -> T {
     let mut p = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-    f(p.get_or_insert_with(|| Programs { tags: Default::default(), pipelines: Vec::new(), big: Default::default() }))
+    f(p.get_or_insert_default())
 }
 
 /// `pipeline`'s number for [`record`] (0 with `VICTORY_MESH_BIG=0`).
@@ -529,7 +616,8 @@ pub(crate) fn tag(pipeline: usize) -> u32 {
     programs(|p| {
         let next = p.pipelines.len() as u32 + 2;
         *p.tags.entry(pipeline).or_insert_with(|| {
-            p.pipelines.push(pipeline);
+            let hash = rooms_file().and_then(|_| crate::pipeline::mesh_hash(pipeline as crate::object::This));
+            p.pipelines.push((pipeline, hash.unwrap_or(0)));
             next
         })
     })
@@ -544,19 +632,29 @@ pub(crate) fn too_big(told: u32) {
     };
     let doublings = (told >> TAG_BITS).max(1);
     programs(|p| {
-        if let Some(&pipeline) = p.pipelines.get(at as usize)
+        if let Some(&(pipeline, hash)) = p.pipelines.get(at as usize)
             && p.big.get(&pipeline).is_none_or(|&d| d < doublings)
         {
             p.big.insert(pipeline, doublings);
             ANY_BIG.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(pipeline = format_args!("{pipeline:#x}"), doublings, "a mesh program's groups did not fit a held run's slice: its calls run alone from now on");
+            tracing::info!(
+                pipeline = format_args!("{pipeline:#x}"),
+                shader = format_args!("{hash:016x}"),
+                doublings,
+                "a mesh program's groups did not fit a held run's slice: its calls get a larger one from now on"
+            );
+            if hash != 0
+                && let Some((least, _)) = run()
+            {
+                keep_room(hash, (least << doublings.min(16)).min(big_slice().unwrap_or(BYTES).max(least)));
+            }
         }
     });
 }
 
-/// Whether `pipeline`'s calls run alone ([`too_big`]).
+/// Whether `pipeline`'s groups went past the least slice once ([`too_big`]).
 pub(crate) fn is_big(pipeline: usize) -> bool {
-    ANY_BIG.load(std::sync::atomic::Ordering::Relaxed) && programs(|p| p.big.contains_key(&pipeline))
+    any_big() && programs(|p| p.doubled(pipeline) > 0)
 }
 
 /// Bytes of a run's commands per call: the pass's compute command at 0
@@ -765,3 +863,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod price;
+#[cfg(test)]
+mod shape;

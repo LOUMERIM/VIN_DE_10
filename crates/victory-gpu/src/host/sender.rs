@@ -251,9 +251,9 @@ impl Host {
             // ranges lie in them.
             unsafe {
                 if !up.fresh {
-                    allocator.Reset()?;
+                    super::life::reset(allocator)?;
                 }
-                list.Reset(allocator, None)?;
+                super::life::open(list, allocator)?;
                 #[cfg(feature = "diagnostics")]
                 let timed = super::rtstamps::compare_start(list);
                 // (With `upq` the submission's memory comes whole into the
@@ -275,9 +275,9 @@ impl Host {
                 let _passes = hash(list, passes, &up.hashed);
                 #[cfg(feature = "diagnostics")]
                 super::rtstamps::prelude_end(list, timed, 7, _passes);
-                list.Close()?;
+                super::life::close(list)?;
                 let mut order = super::QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                super::life::execute(&self.queue, &[Some(list.cast()?)]);
                 *order = (*order).max(job.sent_as);
             }
         } else {
@@ -306,10 +306,10 @@ impl Host {
         unsafe {
             let mut from = 0;
             for to in job.cuts.iter().copied().chain([job.lists.len()]) {
-                self.queue.ExecuteCommandLists(&job.lists[from..to]);
+                super::life::execute(&self.queue, &job.lists[from..to]);
                 from = to;
             }
-            self.queue.Signal(&self.fence, job.value)?;
+            super::life::signal(&self.queue, &self.fence, job.value)?;
         }
         super::awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]

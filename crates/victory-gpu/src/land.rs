@@ -639,6 +639,36 @@ unsafe fn piece_at(
         }
         return 0;
     }
+    // (Frame memory: what the title gives out anew every frame lies in one
+    // large range, declared written whole.)
+    // Until the piece is put, the title's first write into the block since it
+    // was told waits. (Held before it is asked whether it was told: it may be
+    // while the piece goes in.)
+    let landing = (crate::ahead::newer::by_marks() && crate::ahead::was() && !copy.is_null()).then(|| crate::watch::since::Landing::new(title));
+    let marked = landing.as_ref().is_some_and(crate::watch::since::Landing::wrote);
+    if crate::ahead::newer::by_whole_block()
+        && crate::ahead::newer::late()
+        // SAFETY: the caller's copy, or none.
+        && let Some(copy) = unsafe { copy.as_ref() }
+        && !crate::ahead::hold::small(copy.len)
+    {
+        let open = crate::watch::written_since_taken(title / BLOCK * BLOCK, BLOCK);
+        let touched = open || marked;
+        crate::ahead::newer::MARKED[0].fetch_add(u64::from(marked && !open), Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if !touched && landing.as_ref().is_some_and(crate::watch::since::Landing::unsure) {
+            crate::ahead::newer::MARKED[2].fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: the caller's.
+        if let Some(runs) = unsafe { crate::ahead::newer::block_stays(title, now, held, parts, touched) } {
+            let from = title - copy.span().0 as usize;
+            copy.resend_runs(from, &runs);
+            return 0;
+        }
+    }
+    if marked && crate::ahead::newer::late() {
+        crate::ahead::newer::MARKED[1].fetch_add(1, Ordering::Relaxed);
+    }
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
@@ -705,6 +735,8 @@ unsafe fn piece_at(
                 );
             }
         }
+        // SAFETY: the caller's.
+        unsafe { crate::watch::reused::landing(title + from, now.add(from), held.add(from), n) };
         // SAFETY: as above.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
         let mut done = merge(take && beside.is_some());
