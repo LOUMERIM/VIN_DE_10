@@ -71,6 +71,13 @@ const WIDE_KEYS: usize = 12;
 const WIDE: usize = 13;
 const PASSES: usize = 14;
 
+/// The passes' names, by number.
+#[cfg(feature = "diagnostics")]
+const NAMES: [&str; PASSES] = [
+    "clear", "prep", "keys", "scatter", "down", "up", "resolve", "close", "keys before", "before", "behind", "stays",
+    "wide keys", "wide",
+];
+
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
 const F_SHOW_B: u32 = 4;
@@ -681,6 +688,8 @@ impl Context {
                 list.SetComputeRootDescriptorTable(1, table);
                 list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_written));
+                #[cfg(feature = "diagnostics")]
+                crate::host::marks::ours(list, NAMES[pass], false);
                 #[cfg(test)]
                 tests::mark(list, pass);
             };
@@ -726,6 +735,8 @@ impl Context {
                 keep(list, from, to);
             }
             list.ResourceBarrier(&all(REST, D3D12_RESOURCE_STATE_COPY_DEST));
+            #[cfg(feature = "diagnostics")]
+            crate::host::marks::ours(list, "the frame kept as the one before", false);
             #[cfg(test)]
             tests::mark(list, PASSES);
         }

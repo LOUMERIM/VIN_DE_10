@@ -53,6 +53,31 @@ pub fn standing() -> Option<(u64, Duration)> {
     (last != 0 && now() <= last + APART).then(|| (AT.load(Relaxed), Duration::from_micros(last.saturating_sub(from))))
 }
 
+/// When the title's last present was over (0: none was yet).
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// A present of the title's is over.
+pub fn frame() {
+    FRAME.store(now().max(1), Relaxed);
+}
+
+/// For how long the title has shown no frame, once it has shown one.
+pub fn without_frame() -> Option<Duration> {
+    let last = FRAME.load(Relaxed);
+    (last != 0).then(|| Duration::from_micros(now().saturating_sub(last)))
+}
+
+#[cfg(test)]
+#[test]
+fn the_time_without_a_frame_begins_at_the_last() {
+    assert!(without_frame().is_none());
+    frame();
+    std::thread::sleep(Duration::from_millis(3));
+    assert!(without_frame().is_some_and(|t| t >= Duration::from_millis(3)));
+    frame();
+    assert!(without_frame().is_some_and(|t| t < Duration::from_millis(3)));
+}
+
 #[cfg(test)]
 #[test]
 fn looks_at_one_value_are_one_wait() {

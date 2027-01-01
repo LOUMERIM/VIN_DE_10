@@ -202,6 +202,7 @@ impl Shader {
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
+                        halves = t.host.half_views.len(),
                         paired = t.host.user_data.iter().any(|u| {
                             u.root == victory_shader::RootType::Other(victory_shader::emit::USER_DISPATCH_PAIRS_X)
                         }),
@@ -320,7 +321,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.half_views);
     Ok(Translated {
         host,
         threads,

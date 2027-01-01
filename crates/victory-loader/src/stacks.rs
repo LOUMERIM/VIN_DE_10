@@ -4,6 +4,8 @@
 //! `VICTORY_STACKS=stall:<from>:<ms>:<times>` prints them instead, from that
 //! second on and so many times at most, whenever its submissions have stood at
 //! one value in memory, or the title has sent none, for that many milliseconds ([`victory_core::stall`]).
+//! Of [`LONG`] or more, also when no frame came for so long, whoever stands:
+//! twice then, [`APART`] between, to see which threads still move.
 
 use std::ffi::c_void;
 
@@ -56,15 +58,37 @@ fn stall_of(text: &str) -> Option<Stall> {
     Some((std::time::Duration::from_secs(from.parse().ok()?), long, times.parse().ok()?))
 }
 
+/// Shorter times without a frame are the title's own.
+const LONG: std::time::Duration = std::time::Duration::from_secs(5);
+const APART: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn dump_stacks_in_stalls((from, long, times): Stall) {
     use std::time::Duration;
+    let still = || long >= LONG && victory_core::stall::without_frame().is_some_and(|t| t >= long);
     std::thread::sleep(from);
     for _ in 0..times {
         let at = loop {
+            if still() {
+                break None;
+            }
             match victory_core::stall::standing() {
-                Some((at, already)) if already >= long => break at,
+                Some((at, already)) if already >= long => break Some(at),
                 _ => std::thread::sleep(Duration::from_millis(2)),
             }
+        };
+        let Some(at) = at else {
+            eprintln!("VIctory: no frame of the title's for {} ms; its submissions: {:x?}", long.as_millis(), victory_core::stall::standing());
+            dump_stacks();
+            std::thread::sleep(APART);
+            if still() {
+                eprintln!("VIctory: still no frame; its submissions: {:x?}", victory_core::stall::standing());
+                dump_stacks();
+            }
+            while still() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("VIctory: a frame came again");
+            continue;
         };
         // (0: the title has sent nothing.)
         eprintln!("VIctory: the title's submissions stand at the value at {at:#x}");

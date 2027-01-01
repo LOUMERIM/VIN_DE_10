@@ -43,6 +43,14 @@ const BYTES: usize = LISTS * 8;
 /// The most places kept of one recording.
 const PLACES: usize = 1 << 14;
 
+/// `VICTORY_MARKS=own`: only in the lists of ours that make and show the
+/// steady pictures ([`ours`]), some seventy marks a frame. The card stopped in
+/// one of them (2026-12-31, S65), and nothing told where.
+fn own() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MARKS").is_ok_and(|v| v.trim() == "own"))
+}
+
 /// How much is marked: 0 nothing.
 pub(crate) fn level() -> u8 {
     static LEVEL: OnceLock<u8> = OnceLock::new();
@@ -64,7 +72,7 @@ fn words() -> Option<&'static Words> {
         .get_or_init(|| {
             let made = make(&crate::host::host()?.device);
             match &made {
-                Ok(_) => tracing::info!("the card marks where it is in our lists (VICTORY_MARKS={})", level()),
+                Ok(_) => tracing::info!("the card marks where it is in our lists (VICTORY_MARKS={})", if own() { "own".to_owned() } else { level().to_string() }),
                 Err(e) => tracing::warn!(error = %e, "no memory for the card's marks (VICTORY_MARKS)"),
             }
             made.ok()
@@ -124,6 +132,14 @@ fn part_of(list: usize) -> &'static Mutex<Option<HashMap<usize, Recording>>> {
 pub(crate) fn opened(list: &ID3D12GraphicsCommandList) {
     if level() > 0 {
         mark(list, "its beginning", true, false, false);
+    }
+}
+
+/// `what` of a list of ours that makes or shows the steady pictures was just
+/// recorded into `list`; `first`: a new recording of it begins here.
+pub(crate) fn ours(list: &ID3D12GraphicsCommandList, what: &str, first: bool) {
+    if level() > 0 || own() {
+        mark(list, what, first, true, false);
     }
 }
 
@@ -248,7 +264,7 @@ fn reached(numbers: &[u32], passed: u32, done: u32) -> Reached {
 pub(crate) fn at_loss() -> String {
     /// Places told around where a list stopped.
     const TOLD: usize = 12;
-    if level() == 0 {
+    if level() == 0 && !own() {
         return String::new();
     }
     let Some(words) = words() else {

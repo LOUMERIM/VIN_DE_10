@@ -677,6 +677,8 @@ impl Host {
             .map(|(time, picture)| Output { picture: picture.clone(), time })
             .collect();
         moved(texture, state, readable);
+        #[cfg(feature = "diagnostics")]
+        super::marks::ours(l, "the frame's end, begun", true);
         let mut generated = false;
         if let Some(context) = generator {
             let of = Frame {
@@ -721,6 +723,8 @@ impl Host {
                 said(&format!("a picture could not be put together ({e})"));
             }
             #[cfg(feature = "diagnostics")]
+            super::marks::ours(l, if step.time.is_some() { "a generated picture put together" } else { "the title's put together" }, false);
+            #[cfg(feature = "diagnostics")]
             if crate::popwatch::on() {
                 moved(to, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 makes.watched += 1;
@@ -738,6 +742,8 @@ impl Host {
             moved(over, drawn_from, over_state);
         }
         moved(texture, drawn_from, state);
+        #[cfg(feature = "diagnostics")]
+        super::marks::ours(l, "the frame's end, done", false);
         list.close();
         let flown = self.execute_own(list);
         makes.lists[at].1 = flown;
@@ -858,7 +864,7 @@ fn shows(show: &Show) -> windows::core::Result<()> {
                 super::life::reset(allocator)?;
                 super::life::open(list, allocator)?;
                 #[cfg(feature = "diagnostics")]
-                super::marks::opened(list);
+                super::marks::ours(list, "a copy to the window, begun", true);
                 // (The picture is in the common state, from which it is read
                 // as a copy's source and falls back to.)
                 let (shown, copied) = (D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -866,7 +872,7 @@ fn shows(show: &Show) -> windows::core::Result<()> {
                 list.CopyResource(&back, &show.pictures[w.picture]);
                 list.ResourceBarrier(&[transition(&back, copied, shown)]);
                 #[cfg(feature = "diagnostics")]
-                super::marks::waits(list, "a picture copied to the window", true);
+                super::marks::ours(list, "a picture copied to the window", false);
                 super::life::close(list)?;
                 super::life::execute(&show.queue, &[Some(list.cast()?)]);
                 sent += 1;

@@ -162,18 +162,27 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// [`build`] for `container`: programs that may have a loop inside a loop are told apart, whose
-/// loops share a budget (`VICTORY_NEST_LIMIT`). The others keep the key, and the translation,
-/// they had before it; `=0` finds the earlier translations of all again.
+/// [`build`] for `container`. Programs that move halves, and the solver that reads the buffer it
+/// writes, are told apart; the others keep the key, and the translation, they had.
+/// `VICTORY_NEST_LIMIT=0` has keys of its own: the mark of programs that may have a loop inside
+/// a loop is read from the container's compressed bytes and misses most of them, so without
+/// that a translation made with `=0`, whose loops share no budget, was served to a run with
+/// the budget on. (The mark itself stays: every translation of version 7 has the budget, and
+/// a better mark would only have them all made again.)
 fn build_of(container: &[u8]) -> [u8; 32] {
     let build = build();
     let nests = victory_shader::emit::nest_limit() && victory_shader::emit::may_nest(container);
     let earlier = victory_shader::emit::earlier_on() && victory_shader::emit::reads_earlier(container);
-    if !nests && !earlier {
+    let halves = victory_shader::emit::half_views_on() && victory_shader::emit::may_move_halves(container);
+    let unlimited = !victory_shader::emit::nest_limit();
+    if !nests && !earlier && !halves && !unlimited {
         return build;
     }
     let mut hash = blake3::Hasher::new();
     hash.update(&build);
+    if unlimited {
+        hash.update(b"VICTORY_NEST_LIMIT=0");
+    }
     // (Counted up when the budgets change.)
     if nests {
         hash.update(b"VICTORY_NEST_LIMIT=1, budgets 2");
@@ -181,6 +190,10 @@ fn build_of(container: &[u8]) -> [u8; 32] {
     // The solver that reads the buffer it writes as it was (`VICTORY_EARLIER`).
     if earlier {
         hash.update(b"VICTORY_EARLIER=1, 1");
+    }
+    // Typed buffers of 16-bit halves moved as they are (`VICTORY_HALF_VIEWS`).
+    if halves {
+        hash.update(b"VICTORY_HALF_VIEWS=1, 2");
     }
     *hash.finalize().as_bytes()
 }
@@ -405,6 +418,14 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // (Only where there are some: the entries made before keep their form.)
+    if !s.half_views.is_empty() {
+        word(&mut out, s.half_views.len() as u32);
+        for &(slot, dword) in &s.half_views {
+            word(&mut out, u32::from(slot));
+            word(&mut out, dword);
+        }
+    }
     out
 }
 
@@ -475,6 +496,11 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = if r.0.is_empty() { 0 } else { r.word()? as usize };
+    let mut half_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -486,6 +512,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        half_views,
         },
         made_by,
     ))
@@ -522,6 +549,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            half_views: vec![(0, 8), (4, 0)],
         }
     }
 

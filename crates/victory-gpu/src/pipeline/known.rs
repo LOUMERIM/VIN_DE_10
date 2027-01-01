@@ -31,6 +31,8 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[cfg(feature = "diagnostics")]
+mod first;
 mod writer;
 
 const SHADERS: &str = "known-shaders.bin";
@@ -350,11 +352,15 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
+        #[cfg(feature = "diagnostics")]
+        let list = first::open();
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let made = parse(entry, &mut read).and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()));
+        #[cfg(feature = "diagnostics")]
+        if let Some(p) = &made {
+            first::say(*n, list, p);
+        }
+        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made.is_some())));
     }
 }
 

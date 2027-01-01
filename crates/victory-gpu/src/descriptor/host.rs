@@ -1423,6 +1423,29 @@ impl TextureQueue {
         }
     }
 
+    /// Slot `index` with its write number as [`TextureQueue::due`] hands it
+    /// out, if it waits for its upload, due or not and held or not: for a
+    /// pass that has to bring that very slot up to date now
+    /// (`crate::draw::bake`). Not one uploaded whole that waits for another
+    /// look.
+    fn waits(&self, index: u32) -> Option<(u32, u64)> {
+        self.slots.get(&index).filter(|w| w.checked.2 == 0).map(|w| (index, w.write))
+    }
+
+    /// Puts slot `index` into the queue as written in `frame` and due at
+    /// once, unless it waits in it for its upload already: for a texture view
+    /// a shader is about to pick by index whose host slot shows nothing and
+    /// which nothing would bring up to date (a view the spans took for stale
+    /// when the title wrote a newer one of memory it clashes with,
+    /// [`Spans::note`], and which the title reads all the same). One uploaded
+    /// whole that waits for another look is put back too: that look would
+    /// find its memory unchanged and leave it.
+    fn requeue(&mut self, index: u32, frame: u64) {
+        if self.slots.get(&index).is_none_or(|w| w.checked.2 != 0) {
+            self.written(index, frame, frame, false);
+        }
+    }
+
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
     fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
@@ -2278,6 +2301,16 @@ impl HostHeap {
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
     }
 
+    /// See [`TextureQueue::requeue`].
+    pub(crate) fn texture_slots_requeue(&self, indices: &[u32], frame: u64) {
+        indices.iter().for_each(|&index| self.textures.of(index).requeue(index, frame));
+    }
+
+    /// Of the slots `indices`, those that wait: see [`TextureQueue::waits`].
+    pub(crate) fn texture_slots_queued(&self, indices: &[u32]) -> Vec<(u32, u64)> {
+        indices.iter().filter_map(|&index| self.textures.of(index).waits(index)).collect()
+    }
+
     /// Every title slot of the queue that is due at `frame`, and whether
     /// it was uploaded before (in part, or whole and waiting for another
     /// look): for the card accounting line
@@ -2479,6 +2512,14 @@ impl HostHeap {
         }
         let _made = self.made.lock(index);
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+    }
+
+    /// Whether host slot `index` shows something made from another record than
+    /// the title has at `handle` now: a texture that stands for the new one
+    /// until that is shown ([`stands_for`]).
+    pub(crate) fn texture_slot_shows_another(&self, index: u32, handle: u64) -> bool {
+        let key = record_key(handle);
+        self.made.get(index).is_some_and(|shown| shown != 0 && shown != key)
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -6984,6 +7025,35 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// The slots a draw names are handed out whatever their turn: not due
+    /// yet, or held back for lack of room. One uploaded whole that waits
+    /// for another look is not waiting for its upload; put back, it is
+    /// due at once as a slot written now, and so is one the queue did not
+    /// hold. A slot that waits for its upload already keeps its place.
+    #[test]
+    fn slots_a_draw_names_are_handed_out_whatever_their_turn() {
+        let mut q = TextureQueue::default();
+        q.written(5, 1, 0, false);
+        q.written(6, 1, 50, false);
+        q.written(7, 1, 0, false);
+        let due = q.due(1, 100);
+        let write = |index: u32| due.iter().find(|d| d.0 == index).map(|d| d.1).unwrap();
+        assert!(!due.iter().any(|d| d.0 == 6), "slot 6 is not due before frame 50");
+        q.hold(7, write(7), 101);
+        let named = |q: &TextureQueue| -> Vec<u32> { [5, 6, 7, 8].into_iter().filter(|&i| q.waits(i).is_some()).collect() };
+        assert_eq!(named(&q), [5, 6, 7]);
+        assert_eq!(q.waits(7), Some((7, write(7))), "with the write the pass hands back");
+        q.recheck(5, write(5), 9, (0x1000, 0x100), 1234, 0, 1);
+        assert_eq!(named(&q), [6, 7]);
+        let six = q.waits(6);
+        [5, 6, 8].into_iter().for_each(|i| q.requeue(i, 3));
+        assert_eq!(named(&q), [5, 6, 7, 8]);
+        assert_eq!(q.checked(5), None);
+        assert_eq!(q.waits(6), six, "slot 6 waited already: as it was");
+        let now: Vec<u32> = q.due(3, 100).into_iter().map(|d| d.0).collect();
+        assert!(now.contains(&5) && now.contains(&8) && !now.contains(&6) && !now.contains(&7));
     }
 
     /// Textures of which only the smallest levels are held, packed into

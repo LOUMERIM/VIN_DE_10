@@ -24,6 +24,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+mod bake;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -51,14 +53,18 @@ struct TableGroup {
     by_descriptor: Vec<(u32, usize)>,
     /// A bit for each of the first 64 descriptors that is declared.
     named: u64,
+    /// The descriptors the shader moves sixteen bits a channel through, as unsigned integers
+    /// (`HostShader::half_views`).
+    half: Vec<u32>,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], half: &[(u8, u32)]) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
+            .chain(half.iter().map(|h| h.0))
             .collect();
         slots.sort_unstable();
         slots.dedup();
@@ -72,6 +78,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 named: 0,
+                half: half.iter().filter(|h| h.0 == slot).map(|h| h.1 / 8).collect(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
             .collect();
@@ -92,6 +99,10 @@ impl TablePlan {
             group.entries.push(u);
         }
         for group in &mut groups {
+            for &k in &group.half {
+                group.max_dword = group.max_dword.max(k * 8);
+                group.named |= 1u64.checked_shl(k).unwrap_or(0);
+            }
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
         }
@@ -284,12 +295,13 @@ const BAKE_PIXEL_SHADERS: [&str; 8] = [
 ];
 
 /// Says once a run that the bake drew with this program, the `n`th of
-/// [`BAKE_PIXEL_SHADERS`].
-fn note_bake_program(n: usize) {
+/// [`BAKE_PIXEL_SHADERS`], and whether its own textures are known from its
+/// tables ([`bake::tables`]).
+fn note_bake_program(n: usize, its_own: bool) {
     static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let bit = 1u32 << n;
     if TOLD.load(Ordering::Relaxed) & bit == 0 && TOLD.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        tracing::info!(program = BAKE_PIXEL_SHADERS[n], "the title's decoration bake draws with this program");
+        tracing::info!(program = BAKE_PIXEL_SHADERS[n], its_own_textures_known = its_own, "the title's decoration bake draws with this program");
     }
 }
 
@@ -1296,6 +1308,38 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+impl TableGroup {
+    /// Whether the table holds, where the shader moves halves as unsigned integers, a 16-bit
+    /// float or signed buffer view: it is made afresh with that view's unsigned twin
+    /// (`crate::descriptor::halves`), and the title's own slot keeps the title's format for the
+    /// shaders that read it as floats.
+    fn halves_shown(&self, table: u64) -> bool {
+        let mut shown = false;
+        for &k in &self.half {
+            let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+                continue;
+            };
+            if crate::descriptor::halves::half_view(&view).is_some() {
+                shown = true;
+            } else if let Some(format) = crate::descriptor::halves::half_inexact(&view) {
+                once!(
+                    format,
+                    "a shader moves a buffer's 16-bit channels as integers through a view whose values the console converts: they are read and written unconverted"
+                );
+            }
+        }
+        shown
+    }
+
+    /// The view shown in place of the title's at descriptor `k` of the table, if it is another.
+    fn halved(&self, table: u64, k: u32) -> Option<View> {
+        if !self.half.contains(&k) {
+            return None;
+        }
+        crate::descriptor::halves::half_view(&crate::descriptor::view(table + u64::from(k) * 32)?)
+    }
 }
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
@@ -2809,14 +2853,18 @@ impl State {
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
-        if compute || (early_ms == 0 && bake_ms == 0) {
+        if compute {
+            return;
+        }
+        let tables = bake::tables(p);
+        if early_ms == 0 && bake_ms == 0 && tables.is_none() {
             return;
         }
         let program = (bake_ms > 0)
             .then(|| p.stages.iter().find_map(|s| BAKE_PIXEL_SHADERS.iter().position(|&b| b == s.shader.hash)))
             .flatten();
         if let Some(n) = program {
-            note_bake_program(n);
+            note_bake_program(n, tables.is_some());
         }
         let bake = program.is_some();
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2831,12 +2879,15 @@ impl State {
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
-            (left, 2 << 30)
+            Some((left, 2 << 30))
         } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            Some((early_ms, 64 << 20))
         } else {
-            return;
+            None
         };
+        if budget.is_none() && tables.is_none() {
+            return;
+        }
         let Some(heap) = self
             .heaps
             .iter()
@@ -2850,13 +2901,30 @@ impl State {
             return;
         };
         let bake = bake && left > 0;
+        // What this very draw samples, by the draw's own constants: served
+        // whether or not the budgeted pass below gets to it.
+        let sources = tables.and_then(|tables| self.bake_sources(tables, heap, host));
+        let force =
+            bake::forced() && sources.as_ref().is_some_and(|s| !s.queued.is_empty() || !s.unmade.is_empty());
+        let mut budget = budget;
         if bake && !first && bake_exact() {
             let (writes, noted) = host.texture_news();
             if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
-                return;
+                // All there was has been served: this draw's own at most.
+                budget = None;
             }
         }
-        let n = EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1;
+        if budget.is_none() && !force {
+            if let Some(sources) = &sources {
+                bake::note(p, sources, [0; 4], 0, host, false);
+            }
+            return;
+        }
+        let bake = bake && budget.is_some();
+        let n = match budget {
+            Some(_) => EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1,
+            None => 0,
+        };
         if bake && n.is_power_of_two() {
             let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
             tracing::info!(
@@ -2869,11 +2937,23 @@ impl State {
             );
         }
         let began = std::time::Instant::now();
-        PASS_BUDGET.set(Some((budget.0, budget.1, bake)));
+        let (ms, bytes) = budget.unwrap_or((0, 0));
+        PASS_BUDGET.set(Some((ms, bytes, bake)));
+        if force && let Some(sources) = &sources {
+            host.texture_slots_requeue(&sources.unmade, frame);
+            let slots = sources.queued.iter().chain(&sources.unmade).copied().collect();
+            bake::FIRST.set(Some((slots, budget.is_none())));
+        }
+        bake::DONE.set([0; 4]);
         crate::texture::BAKING.set(bake && bake_exact());
         self.heap_textures(list, heap, host);
         crate::texture::BAKING.set(false);
         PASS_BUDGET.set(None);
+        bake::FIRST.set(None);
+        if let Some(sources) = &sources {
+            let lacked = if force { Self::bake_shown(sources, host) } else { 0 };
+            bake::note(p, sources, bake::DONE.get(), lacked, host, force);
+        }
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
@@ -3007,12 +3087,17 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        // A bake draw's own textures (`State::early_textures`), and whether
+        // this run is for them alone: then nothing of the queue's upkeep is
+        // done, which a pass of this frame did or will do.
+        let sources = bake::FIRST.take();
+        let only = sources.as_ref().is_some_and(|s| s.1);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
-        if !room {
+        if !room && !only {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
         }
@@ -3022,7 +3107,7 @@ impl State {
         let mut small_made = 0u32;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
-        if room {
+        if room && !only {
             host.texture_slots_room(frame);
             // And the textures made small for want of room get their levels,
             // a part each pass (their copies are made at the next pass; the
@@ -3030,7 +3115,8 @@ impl State {
             if crate::resource::small_when_full() {
                 crate::resource::grow_small(GROW_PER_PASS);
             }
-        } else if crate::resource::small_when_full()
+        } else if !only
+            && crate::resource::small_when_full()
             && let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0)
         {
             // No room on the card, but blocks of the texture pool that are
@@ -3038,23 +3124,31 @@ impl State {
             // no more of it, and the small ones they replace go back there.
             crate::resource::grow_small(free.min(GROW_PER_PASS));
         }
-        // Slots whose texture's memory the runtime mapped, unmapped or
-        // wrote since the last pass are due again.
-        host.texture_slots_remapped(frame);
-        host.texture_slots_short(frame);
-        // The slots of textures whose first level with memory (levels on
-        // demand), or whose host copy for one with more levels, changed since
-        // the last pass are made again from it; those whose new view's upload
-        // has run are made from that.
-        host.texture_views_remade();
-        host.texture_slots_flip();
+        if !only {
+            // Slots whose texture's memory the runtime mapped, unmapped or
+            // wrote since the last pass are due again.
+            host.texture_slots_remapped(frame);
+            host.texture_slots_short(frame);
+            // The slots of textures whose first level with memory (levels on
+            // demand), or whose host copy for one with more levels, changed since
+            // the last pass are made again from it; those whose new view's upload
+            // has run are made from that.
+            host.texture_views_remade();
+            host.texture_slots_flip();
+        }
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
-        if room {
+        if room && !only {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        // (A run for a draw's own textures alone needs none of the queue's
+        // others, and leaves the counts as the last whole pass had them.)
+        let (mut due, census) = if only {
+            Default::default()
+        } else {
+            host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 })
+        };
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -3064,14 +3158,30 @@ impl State {
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
-        HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
-        for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
-            count.store(now, Ordering::Relaxed);
+        if !only {
+            HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+            for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
+                count.store(now, Ordering::Relaxed);
+            }
         }
+        // The bake draw's own come first, due or not, and once.
+        let sourced = match &sources {
+            Some((slots, _)) => {
+                let first = host.texture_slots_queued(slots);
+                due.retain(|d| !first.iter().any(|f| f.0 == d.0));
+                let n = first.len();
+                due.splice(0..0, first);
+                n
+            }
+            None => 0,
+        };
+        let mut sourced_bytes = 0u64;
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
-        Self::card_accounting(heap, host, frame, room);
+        if !only {
+            Self::card_accounting(heap, host, frame, room);
+        }
         // The frames in about four seconds, between 16 and 256: how long a
         // slot with nothing to upload waits at most for its next look. In
         // frames alone it was 120: four minutes at the opening cutscene's
@@ -3080,7 +3190,7 @@ impl State {
         // the looks are now only for what that does not tell.)
         static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
-        let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
+        let took = if only { 100 } else { now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1) };
         // (`took` is since the last pass, of any heap and list: several a
         // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
         // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
@@ -3138,13 +3248,27 @@ impl State {
             )
         };
         let began = std::time::Instant::now();
-        BAKE_SERVED.store(0, Ordering::Relaxed);
+        if !only {
+            BAKE_SERVED.store(0, Ordering::Relaxed);
+        }
         let mut served = true;
-        for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+        for (n, (index, write)) in due.into_iter().enumerate() {
+            // One of a bake draw's own: now, whatever the budget and the
+            // card's room, up to bytes of its own.
+            let source = n < sourced && sourced_bytes < bake::at_most();
+            if n < sourced && !source {
+                once!("a decoration bake draw samples more than VICTORY_BAKE_SOURCES_MB megabytes of textures not on the card yet: the rest take their turn");
+            }
+            if !source && (SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span) {
                 served = false;
                 break;
             }
+            // One of a bake draw's own is made as the bake's are: its upload
+            // waits for title memory that is being remapped.
+            if sourced > 0 {
+                crate::texture::BAKING.set(baking || (source && bake_exact()));
+            }
+            let baking = baking || source;
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -3214,6 +3338,9 @@ impl State {
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
+                    if source {
+                        bake::done(0, 0, 1, 0);
+                    }
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
@@ -3223,7 +3350,15 @@ impl State {
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    // (One of a bake draw's own is left so only if the
+                    // host slot shows what was uploaded then.)
+                    if mapped <= host.texture_slot_mapped(index)
+                        && !(source
+                            && !heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)))
+                    {
+                        if source {
+                            bake::done(0, 0, 0, 1);
+                        }
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
@@ -3258,7 +3393,7 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            if !room && !source {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
@@ -3331,7 +3466,7 @@ impl State {
             }
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
             // commit is short; after the unmapped slots above were let go.)
-            if !crate::residency::admit_texture_pass(required) {
+            if !crate::residency::admit_texture_pass(required || source) {
                 served = false;
                 break;
             }
@@ -3500,6 +3635,10 @@ impl State {
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
             }
+            if source {
+                bake::done(1, if tabled { 0 } else { bytes }, 0, 0);
+                sourced_bytes += bytes;
+            }
             if tabled {
                 // Nothing was staged here, so nothing is counted or spent,
                 // and the staging buffer stays: taking it away made the
@@ -3536,6 +3675,9 @@ impl State {
                 }
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        if sourced > 0 {
+            crate::texture::BAKING.set(baking);
         }
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
@@ -5204,9 +5346,11 @@ impl State {
                 name(Some(words));
                 continue;
             }
+            let halved = group.halved(table, k);
             // A view this list has made before: its descriptor copied,
             // and nothing more if nothing changed in the list since.
             if list_views
+                && halved.is_none()
                 && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                 && let Some(mut listed) = host.make_listed(list, recording, words, index, batched)
             {
@@ -5305,7 +5449,7 @@ impl State {
                     if view.shows_nothing() {
                         name(words);
                     }
-                    host.make_at(index, &view);
+                    host.make_at(index, halved.as_ref().unwrap_or(&view));
                     let kind = used.map(|u| u.kind).or_else(|| {
                         selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                     });
@@ -5364,6 +5508,7 @@ impl State {
             self.noted.clear();
         }
         let mut fresh = [0u64; 4];
+        let mut halves = [0u64; 4];
         let tell_ahead = crate::asked!("VICTORY_TELL_AHEAD");
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -5378,7 +5523,12 @@ impl State {
                     }),
                     _ => false,
                 };
-            if needs_snapshot {
+            let halved = !group.half.is_empty()
+                && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if group.halves_shown(table));
+            if halved {
+                halves[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
+            if needs_snapshot || halved {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
@@ -5411,7 +5561,14 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let selected = self.picked(group, compute);
+            let mut selected = self.picked(group, compute);
+            let halved = selected_slot(&halves, slot);
+            if halved {
+                // (Half places past the start of the range that declares them.)
+                selected.extend(group.half.iter().filter(|&&k| group.entry(k).is_none()));
+                selected.sort_unstable();
+                selected.dedup();
+            }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -5427,6 +5584,11 @@ impl State {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                }
+                // (Another table than the same slots made for a shader that reads them in the
+                // title's formats.)
+                for &k in group.half.iter().filter(|_| halved) {
+                    h.add([u32::MAX, k, 0x4861_6c66]);
                 }
                 (table, n, h.0)
             };

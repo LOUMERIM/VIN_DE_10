@@ -88,6 +88,8 @@ mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod halves_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod agility;
@@ -136,6 +138,7 @@ pub use shader::{
 };
 
 pub use lower::earlier::{on as earlier_on, reads_earlier};
+pub use lower::halves::{may_move_halves, on as half_views_on};
 pub use lower::nest::{may_nest, on as nest_limit};
 
 /// The loop limit without an override: 2^20.
@@ -409,6 +412,12 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Table descriptors (root parameter, dword offset in the table) whose buffer the shader
+    /// reads or writes sixteen bits a channel, in order. The DXIL moves them as unsigned
+    /// integers, which an unsigned 16-bit view carries unchanged; the host shows the shader a
+    /// 16-bit float or signed buffer view at these places as the unsigned format of the same
+    /// layout (`VICTORY_HALF_VIEWS`, `lower/halves.rs`).
+    pub half_views: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -655,13 +664,15 @@ fn mesh_as_vertex_shader(
         && indices.samplers == compute.samplers
         && indices.root_cbvs == compute.root_cbvs
         && indices.root_srvs == compute.root_srvs
-        && indices.root_uavs == compute.root_uavs;
+        && indices.root_uavs == compute.root_uavs
+        && indices.half_views == compute.half_views;
     let inside = wave.is_none()
         && vertex.user_data.iter().all(|u| compute.user_data.contains(u))
         && compute.samplers.starts_with(&vertex.samplers)
         && within(&vertex.root_cbvs, &compute.root_cbvs)
         && within(&vertex.root_srvs, &compute.root_srvs)
-        && within(&vertex.root_uavs, &compute.root_uavs);
+        && within(&vertex.root_uavs, &compute.root_uavs)
+        && vertex.half_views.iter().all(|h| compute.half_views.contains(h));
     if !same {
         why("indices: binds otherwise than the compute form");
     } else if !inside {
@@ -692,6 +703,7 @@ fn fallback_vertex_shader(
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
     }
 }
 
@@ -1200,6 +1212,7 @@ fn emit_program_with(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        half_views: l.half_views,
     };
     Ok((shader, wave_size, kept.0, kept.1))
 }
@@ -2070,6 +2083,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2082,6 +2096,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2692,6 +2707,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            half_views: l.half_views,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2828,6 +2844,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2976,6 +2993,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3392,6 +3410,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

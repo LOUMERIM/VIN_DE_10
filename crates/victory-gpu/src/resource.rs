@@ -1563,6 +1563,12 @@ pub(crate) static SMALL_WHY: [std::sync::atomic::AtomicU64; 10] = [const { std::
 #[cfg(windows)]
 pub(crate) static SMALL_NO_VIEW: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether title texture `this` is one of them ([`make_small`]) now.
+#[cfg(windows)]
+pub(crate) fn small_now(this: This) -> bool {
+    resource(this).host.small.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Textures made small for want of room and not grown yet.
 #[cfg(windows)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
