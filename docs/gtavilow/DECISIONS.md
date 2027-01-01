@@ -822,3 +822,17 @@ debug + ~1 GB de diag. Custo: recompilar um crate leva um pouco mais. Se o espa�
 acima dos ≥ 40 GB que o #465 pede. Meta da Fase 4: reduzir o commit de pico para o pagefile
 poder baixar. Orçamento do C:, com piso de 15 GB livres: toolchain (~1,5 GB de Rust e ~7 GB do MSVC),
 `target/` com um único perfil (diag, ~8 GB), cache de shaders (~3 GB).
+
+**D-112 (2026-12-31; provada no jogo). Os números de 16 bits passam como estão pelas vistas inteiras das tabelas** (`VICTORY_HALF_VIEWS`, ligada por
+padrão; `0`: como antes). A rede que move os rostos guarda meios-números (16 bits) em vistas `R16G16B16A16_UINT`; traduzida por números de 32 bits, tudo
+que ela lia dava zero, e nenhuma boca se mexia. Na placa: 0 de 64 pares chegavam, agora os 64. No jogo, a mesma fala: boca parada sem (1 de 1), boca que
+se mexe com (2 de 2). De fxceless/victory-fork#927 (tippythetaidum), pelo PR 578 do Belobug (pr0vId3nce). A chave do cache olha o código
+**descomprimido** de cada programa. Aberto: o custo em quadros por segundo e a roupa trocada em 2 de 12 passadas (S69). Descartado: `TRANSLATOR_VERSION`
+8, que faria todos os programas serem traduzidos de novo para mudar 34.
+
+**D-113 (2026-12-31). A pintura da roupa e da pele espera as próprias texturas** (`VICTORY_BAKE_SOURCES`, ligado; `=0` só conta; `VICTORY_BAKE_WAIT_MS`, 250). O jogo pinta
+estampas, sujeira e tatuagens uma única vez, em texturas dele, e cita as fontes dentro de registros. Uma textura recém-criada só aparece na vaga quando as listas já
+enviadas terminam (`VICTORY_SHOW_NEW_LATER`, que fica: sem ele a placa cai por falha de página), e até lá a vaga mostra a neutra ou outra que possa substituí-la. Na
+pintura isso ficava até o fim. Agora esse desenho lê o que cita, envia antes e espera as listas anteriores. Medido em 15 aberturas alternadas: 3 a 9 pinturas erradas em
+cada uma das 8 sem, 0 em cada uma das 7 com, ao custo de no máximo 114 ms por abertura. A parte de achar e enviar as texturas vem do Belobug 611 (tmart06, de
+fxceless#1264); a espera é nossa.

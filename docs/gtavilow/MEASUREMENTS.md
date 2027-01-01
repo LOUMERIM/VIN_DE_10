@@ -3210,3 +3210,75 @@ o `victory.exe` do zip (`01df674` do VIN_DE_10, código da `524cda584`), da past
 Vãos sem quadro gerado: `rel2` 4 (690 a 760 s, o maior de 881 ms), 0 na chegada. Memória do programa na `rel1`: 19.124 MB aos 900 s, 19.183 aos 1.800, 19.247 aos 2.380
 (`mov67-k`: 19.958, 20.783, 21.128). Nenhum erro no console. Placa certa antes e depois. **Travas:** a última foi em 27/12 às 22:39 (`LiveKernelEvent` 141 e `Display` 4101); de
 28/12 00:35 a 31/12 08:54, 105 rodadas e 27,7 h sem nenhuma. **Às 09:19 de 31/12 voltou uma** (`rdf5-k`, 141, aos ~336 s): S65.
+
+## 2026-12-31, tarde: 12 ou 4 leitores do disco, na mesma versão (`prv1-k` a `prv8-k`, next243)
+
+Oito passadas de 16 min com `VICTORY_STEADY=30`, `VICTORY_STEADY_FILL=12` e `VICTORY_INFLATE=libdeflate`, em ordem A B B A A B B A (B = `VICTORY_DSTORAGE_PLAY=4`). Placa 0/0
+antes e depois de todas, nenhum erro, nenhuma trava, nenhuma parada na entrada do mundo. Lentos: segundos abaixo de 10 quadros reais, de 690 a 930 s (`$TEMP/readers.py`).
+
+| Passada | leitores | lentos | na tela, 690–760 s | na tela, 760–900 s | vãos fora da chegada | vãos na chegada (o maior) |
+|---|---|---|---|---|---|---|
+| `prv1` | 12 | 8,4 % | 30,0 | 29,5 | 0 | 4 (684 ms) |
+| `prv4` | 12 | 6,7 % | 28,9 | 30,0 | 5 (871 ms) | 0 |
+| `prv5` | 12 | 6,7 % | 30,0 | 29,4 | 0 | 4 (1.513 ms) |
+| `prv8` | 12 | (10,9 %) | (27,2) | (26,6) | (95) | (27) |
+| `prv2` | 4 | 3,8 % | 30,0 | 29,8 | 0 | 1 (1.258 ms) |
+| `prv3` | 4 | 0,8 % | 29,9 | 30,0 | 1 (405 ms) | 0 |
+| `prv6` | 4 | 5,4 % | 30,0 | 29,5 | 0 | 3 (1.231 ms) |
+| `prv7` | 4 | 5,0 % | 28,7 | 30,0 | 6 (673 ms) | 0 |
+
+A `prv8` não vale: tem uma pausa de ~0,7 s a cada 6 s do começo ao fim (a TV desligada, S45), e eu rodei buscas no repositório ao lado dela. Sem ela, 4 leitores ficam abaixo em
+12 de 12 pares, e os vãos fora da chegada são 7 contra 5 (a regra aceita até 2 a mais). A regra pede 13 pares de 16: falta uma passada A para fechar.
+
+Quadros reais por segundo (12 leitores: `prv1`, `4`, `5`; 4 leitores: `prv2`, `3`, `6`, `7`): cela 17,2/17,0/16,6 e 17,0/17,3/18,2/16,7; corredor 19,3/19,1/20,0 e
+19,5/19,6/20,4/20,1; a caminho da loja 16,6/13,1/16,5 e 17,8/14,6/21,8/13,3; chegada 14,0/15,5/14,8 e 14,2/15,3/14,8/15,3; loja 14,1/14,5/14,2 e 13,8/14,2/14,7/14,1.
+
+Antes, na next242: `ors3-k` e `ors4-k` (16 min, 4 leitores, 30 pedidos) com 5,9 e 9,2 % lentos, 30,0 na tela fora da chegada; `ors5-k` (30 min) não vale: S67.
+
+## 2026-12-31, noite: quanto custa o conserto das bocas (`hal1-k` a `hal4-k`, next245) e a `prv9-k`
+
+16 min cada, 4 leitores, `VICTORY_STEADY=30`; `VICTORY_HALF_VIEWS` 1 0 0 1. **As cinco com a TV desligada** (pausa de ~0,7 s a cada 6 s): servem entre si, não contra as da tarde. Mediana
+de quadros por segundo fora da pausa e, entre parênteses, desenhos por quadro (`$TEMP/dpf.py`):
+
+| Passada | bocas | parado | cela | corredor | a caminho | chegada | loja |
+|---|---|---|---|---|---|---|---|
+| `hal1` | com | 18,9 (1.048) | 16,0 (1.335) | 20,0 (1.039) | 20,9 (644) | 15,0 (1.750) | 15,0 (1.887) |
+| `hal4` | com | 18,8 (1.073) | 16,0 (1.268) | 19,8 (1.088) | 22,3 (842) | 18,0 (834) | 14,0 (1.953) |
+| `hal2` | sem | 18,9 (1.045) | 16,0 (1.195) | 20,0 (1.055) | 19,5 (679) | 15,0 (1.775) | 14,0 (1.973) |
+| `hal3` | sem | 18,0 (1.063) | 17,0 (1.168) | 18,9 (1.132) | 21,0 (874) | 18,0 (771) | 17,4 (1.076) |
+| `prv9` (12 leitores, next243) | sem | 18,0 (1.078) | 15,9 (1.397) | 19,9 (1.067) | 20,8 (670) | 15,0 (1.668) | 15,0 (1.890) |
+
+As diferenças seguem os desenhos por quadro (a `hal3` e a `hal4` andaram por outro lugar na chegada), não o conserto. Na tela, 26,1 a 27,3 quadros por segundo nas cinco, por causa da pausa.
+
+## 2026-12-31, noite: pinturas de roupa feitas com a textura errada (`bak1-k` a `bak16-k`)
+
+3 min cada (a abertura), `VICTORY_HALF_VIEWS=1`, 4 leitores. Pinturas (~285 por abertura) em que alguma fonte não estava na vaga (`draws_with_some_wrong_so_far`):
+
+| | passadas | pinturas erradas em cada | esperas | erros |
+|---|---|---|---|---|
+| só contando (`VICTORY_BAKE_SOURCES=0`) | `bak1`, `3`, `5`, `7`, `9`, `11`, `13`, `15` | 6, 6, 3, 8, 9, 4, 4, 7 | - | 0 |
+| envia antes, sem esperar (next246) | `bak2` | 4 | - | 0 |
+| envia antes e espera (next247 e 248) | `bak4`, `6`, `8`, `10`, `12`, `14`, `16` | 0, 0, 0, 0, 0, 0, 0 | 0 a 5 por abertura, 24 a 114 ms somados, nenhuma esgotada | 0 |
+
+Na `bak3`, as vagas erradas mostravam **outra textura**, não a neutra. Placa 0/0 antes e depois. Nas imagens de 100 a 172 s das dezesseis, nenhuma blusa com estampa trocada, com ou sem
+(1 em ~44 antes): a contagem prova o mecanismo, não que a blusa da `rou16-k` era ele.
+
+Uniforme na lanchonete (S69) nas mesmas dezesseis, todas com o conserto das bocas: `bak4`, `bak11` e `bak12`. Pedidos de disco servidos entre a carga da cena e a hora da troca
+da roupa (`$TEMP/swapds.py`, 27 passadas): erradas 8,9 / 9,2 / 14,3 / 14,4 / 16,5 mil; certas 13,5 a 30,0 mil (postos 1, 2, 5, 6 e 7 de 27; por acaso, 0,04 %).
+
+## 2027-01-01, 00:22: a v0.4.1 rodada do zip, 40 minutos (`rel41`)
+
+O `victory.exe` do zip (`2e7339d` do VIN_DE_10, código da `d81ff4673`), da pasta extraída, com o `play.ps1` como sai, sem quadros gerados, no roteiro da `rel1` (v0.4.0). Quadros
+reais por segundo, média do trecho, e desenhos por quadro (mediana). Gravador leve só dos 95 aos 172 s.
+
+| Trecho | v0.4.0 (`rel1`) | v0.4.1 (`rel41`) |
+|---|---|---|
+| 180–300 s, parado | 18,8 (1.061) | 19,6 (1.072) |
+| 300–450 s, cela | 17,4 (1.207) | 18,0 (1.341) |
+| 450–690 s, corredor | 20,2 (1.109) | 20,0 (1.042) |
+| 1.200–1.800 s, loja | 15,4 (1.889) | 15,7 (1.941) |
+| 1.800–2.390 s, loja | 14,9 (2.029) | 15,2 (2.027) |
+
+**Dos 690 aos 1.200 s não dá para comparar:** nesta partida a ida à loja começou ~140 s mais tarde (1.440 desenhos por quadro dos 930 aos 1.200 s, contra 1.920). Os segundos abaixo de
+10 fps na ida: 20 (840 a 930 s), contra 26 na `rel1` (720 a 780 s). 0 erros; placa certa antes e depois; 512 pinturas de roupa, nenhuma errada, 5 esperas (165 ms);
+memória do programa 18.743 MB aos 900 s, 19.031 aos 1.800, 19.144 aos 2.380. TV ligada (sem a pausa dos 6 s). Uniforme no banco da praia por 0,8 s, moletom certo na lanchonete.

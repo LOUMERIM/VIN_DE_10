@@ -43,7 +43,7 @@ powershell -ExecutionPolicy Bypass -Command "& .\scripts\play.ps1 -Exe '<pasta d
 - `VICTORY_CROWD = '0.5'` e `VICTORY_TRAFFIC = '0.5'`: metade das pessoas e dos carros (+4 %).
 - `VICTORY_SKIP_SHADOW_MESH = '1'`: sem as sombras distantes do cenário (+1 a +4 %).
 
-## Onde estamos (31/12/2026)
+## Onde estamos (01/01/2027)
 
 Quadros por segundo que o jogo faz, pela média de cada trecho, no perfil low (escala 0,4):
 
@@ -60,11 +60,16 @@ São os quadros que o jogo faz, pela média de cada trecho, no mesmo roteiro com
 uma rodada de 40 minutos da v0.3.0, uma de 40 do zip desta versão e uma de 16 dele com quadros gerados. Com eles, **a janela
 mostrou 30,0 imagens por segundo** na cela, no corredor e na loja; nas cenas a caminho dela houve quatro paradas, a maior de 0,9 s.
 
+**A v0.4.1 conserta duas coisas da imagem:** as bocas se mexem quando os personagens falam (nunca se mexiam), e roupa e pele são pintadas com
+as próprias texturas (3 a 9 pinturas erradas por abertura antes; 1 em ~7 mil, em 27 aberturas, agora). Os quadros por segundo são
+os mesmos: numa partida de 40 minutos do zip, 19,6 parado, 18,0 na cela, 20,0 no corredor e 15,2 a 15,7 na loja, sem erro nem trava.
+
 **Estabilidade**, desde 28/12, quando as duas proteções entraram: sem quadros gerados, nenhuma trava da placa em 9,5 horas (34 rodadas);
 com eles, uma em 18,6 horas (73 rodadas), de causa ainda não achada. A v0.3.0 tem os dois defeitos protegidos aqui: troque por esta.
 
 **O que ainda não está bom:** paradas de 0,4 a 1,8 s ao chegar a lugares novos; mãos e mangas rasgadas nos quadros gerados quando o
-quadro do jogo demora muito; e o antebraço de um guarda, no começo, que às vezes sai com cores erradas.
+quadro do jogo demora muito; e, na cena do banco da praia, no começo, a Lúcia de uniforme por 1 a 2 s antes de trocar para o moletom
+(7 de 13 aberturas: a roupa nova chega tarde do disco).
 
 O caminho até aqui:
 
@@ -92,6 +97,7 @@ O caminho até aqui:
 | 28/12 | sombreado liso sem barycentrics; salas que sumiam e quadros vermelhos | imagem |
 | 24–30/12 | quadros gerados entre os do jogo (opcional) | 30 imagens por segundo na tela |
 | 31/12 | **v0.4.0**: tudo isso | ver acima |
+| 01/01 | **v0.4.1**: as bocas se mexem; roupa e pele com as próprias texturas | imagem |
 
 - **A CPU é o limite, e a placa vem logo atrás.** Mesmo com o mundo desenhado a 422x237 o quadro leva os mesmos ~50 ms: dos 12
   processadores lógicos, 9,7 estão ocupados. A placa tem ~47 ms de trabalho por quadro.
@@ -190,9 +196,9 @@ Projeto de fãs, sem ligação com a Rockstar Games, a Take-Two Interactive ou a
 VIN_DE_10 is a fork of VIctory, the compatibility layer that runs the Xbox Series title on Windows.
 - **Target:** an RX 580 8 GB (Polaris, no mesh shaders), a Ryzen 5 4500 and 16 GB of RAM on Windows 10.
 - **Goals:** a steady 20 fps from the title on the low profile, and 30 pictures a second on screen with generated frames.
-- **Today (v0.4.0):** 19–20 fps from the title in the first region and ~15 in the store, at a 0.4 render scale; optionally 30 pictures a
+- **Today (v0.4.1):** 19–20 fps from the title in the first region and ~15 in the store, at a 0.4 render scale; optionally 30 pictures a
   second on screen with frames generated between them (17–18 and ~14 from the title then). Arriving at new places still stalls for
-  0.4–1.8 s. Since two causes of GPU hangs were closed (v0.3.0 has both): none in 9.5 h without generated frames, one in 18.6 h with them. The exe needs a CPU with AVX2.
+  0.4–1.8 s. New in v0.4.1: mouths move when characters speak, and clothes are painted from their own textures. Since two causes of GPU hangs were closed (v0.3.0 has both): none in 9.5 h without generated frames, one in 18.6 h with them. The exe needs a CPU with AVX2.
 - **Releases:** a zip with `victory.exe` and the scripts. Add the Agility SDK 1.618.5 (`D3D12Core.dll` and
   `d3d12SDKLayers.dll` from the `Microsoft.Direct3D.D3D12` 1.618.5 NuGet package) under `.local\agility\1.618.5\`, then run
   `scripts\play.ps1 -Exe <your copy's game_scarlett_master.exe> -Profile low`.

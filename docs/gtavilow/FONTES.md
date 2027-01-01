@@ -952,3 +952,15 @@ A diferença: lá a fila das leituras avulsas passa na frente quando o jogo est�
 
 **Não refazer (medido por eles, `better`):** fila de tarefas longas ordenada até o fim (trava as 8 threads), `prefetch` e atalhos em `draw.rs` (dentro do ruído), espera girando em vez de
 dormir, páginas de 2 MB (exigem privilégio do Windows). E um aviso já atendido aqui: multiplicar e somar numa instrução só onde o console arredonda duas vezes dá manchas pretas na pele; o nosso tradutor separa.
+
+## 2026-12-31: os PRs do índice que falam de defeitos que o usuário viu (rostos, bocas, pele, cabelo)
+
+Lidos depois que a boca parada (S68) apareceu com o conserto já no índice, sem ter sido lido.
+
+| PR | O que é | Aqui |
+|---|---|---|
+| Belobug 578 (e 611, que o repete), de fxceless#927 | acessos de 16 bits por vistas inteiras: a rede do rosto | **portado em 31/12** (`VICTORY_HALF_VIEWS`), visto no jogo |
+| avatarmanz 55, `c7b3853ed` | contagem de registros nas vagas das tabelas ("the faces stood still") | não se aplica: o defeito é de quem lê a contagem de uma tabela do host; nós perguntamos o tamanho ao D3D12 |
+| avatarmanz 454, `c36478c33` (fxceless#1026) | `v_mac_legacy_f32` e `v_mad_legacy_f32` fundidos, como o RDNA 2 os roda; lábios sem o bico | **candidato**, não portado: o `CS_ComputeStickyLips` usa 33 deles. Muda ~6.000 traduções, e na Polaris a soma-multiplicação fundida é mais cara que a separada: portar só para os programas do rosto, se os lábios fechados parecerem forçados. Nas gravações de hoje parecem naturais |
+| avatarmanz 449 | pele assada com o jogo a 5 quadros na carga (`VICTORY_LOAD_FPS`) | não: é a pele que falta no Linux; aqui ela aparece |
+| fxceless#1264 (dentro do Belobug 611) | texturas da pintura de um personagem enviadas antes do desenho dela | é o assunto da S46: **portado em 31/12** (`VICTORY_BAKE_SOURCES`, D-113), com uma espera nossa sem a qual não bastava aqui |

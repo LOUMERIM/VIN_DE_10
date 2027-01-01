@@ -1,9 +1,29 @@
 # Estado atual
 
-> **31/12, 09:00: a v0.4.0 está pronta e o usuário vai publicá-la** (pediu "Lança a 0.4"; o login no GitHub é dele). Passo a passo e notas em `.local\release-0.4.0\`. O zip rodou
-> 40 min como sai e 16 min com quadros gerados, sem travar (MEASUREMENTS, 31/12). `VICTORY_STEADY=30` vai desligado de fábrica. O `vilowka` também espera o login: tudo desde
-> `8d6e14939`. **Aberto:** 20 quadros reais com a geração ligada (hoje 17 a 19, 14 na loja), as paradas nas cenas a caminho da loja e na chegada (S14; `rdf4-k` e `rdf5-k`
-> decidem os 4 leitores), as mãos nas paradas longas (S61).
+> **01/01, 00:30: a v0.4.1 do VIN_DE_10** (o usuário pediu às 23:05 de 31/12): as bocas (D-112) e a pintura da roupa (D-113), código da `d81ff4673`. O zip rodou 40 min como sai, 0 erros, placa certa,
+> mesmos quadros da v0.4.0 (`rel41`, MEASUREMENTS). Testes do CI verdes aqui e no GitHub. Vai sem `VICTORY_DSTORAGE_LOAD` (não provada) e com o uniforme no banco da praia por ~1 s anotado.
+> **Achados no caminho:** 1 pintura de roupa errada em ~7 mil ainda passa (conserto de uma linha escrito em `draw.rs`, sem compilar nem medir); S70, desenho por mesh que não pinta nada com
+> vários testes na placa, igual na v0.4.0. **Às 06:05:** `lod1-k` a `lod12-k` e `prv10-k` (`$TEMP/go52.sh`, rearmada às 23:18 a pedido do usuário).
+
+> **31/12, 21:48: a versão de jogo do usuário (`target\diag`) é a next249 (`d81ff4673`: bocas e pintura da roupa), 16 min e 18 aberturas sem erro.** Uniforme na lanchonete (S69): 0 em 16
+> nessa versão; no banco da praia ele ainda aparece por 1 a 2 s em metade das aberturas, porque os leitores do disco ficam sem processador na entrada da cena. Conserto escrito e **não provado**:
+> `VICTORY_DSTORAGE_LOAD=n` (desligada; next250, testes ok). **De dia:** `lod1-k` a `lod12-k` e `prv10-k` (`$TEMP/go52.sh`). **Espera o usuário:** o sim para a v0.4.1 pública.
+
+> **31/12, 20:00: a pintura da roupa não sai mais com a textura de outra (S46, D-113, `VICTORY_BAKE_SOURCES`).** Contado em 15 aberturas alternadas: 3 a 9 pinturas erradas
+> sem, 0 com. O conserto das bocas não custa quadros que se vejam (`hal1` a `hal4-k`). O uniforme da prisão na lanchonete (S69) é a carga que chega tarde, não as bocas: falta
+> ver quem tira o processador dos leitores na entrada da cena (família da S14). **Falta:** a passada com a TV ligada que fecha a regra dos leitores (`prv9-k` não valeu: TV desligada), trocar o
+> `target\diag` do usuário pela versão nova, e a v0.4.1 pública, que espera o sim do usuário. A trava com quadros gerados (S65) não voltou em ~6 h.
+
+> **31/12, 17:00: as bocas se mexem (S68, D-112).** O usuário viu que nenhum personagem mexia a boca; era o tradutor, que zerava os números de 16 bits da
+> rede do rosto. Consertado e visto no jogo (`a2312e3ee`); falta medir o custo e levar para a versão pública. **Oito rodadas de 12 contra 4 leitores do
+> disco:** 4 leitores melhores em 12 de 12 pares; falta uma passada para a regra (`prv9-k`). **Abertas:** a trava com quadros gerados (S65) e o jogo parado na
+> entrada (S67), que não voltaram em ~4 h; roupa errada na abertura (S69) e textura de outra roupa (S46, caso novo).
+
+> **31/12, 09:35: a v0.4.0 está publicada** (release com o zip, tag no `e8bb77f` do VIN_DE_10; o zip baixado da página tem o SHA-256 das notas). A geração de quadros vai
+> desligada e como experimental, porque **a placa travou às 09:19 na `rdf5-k`, com ela ligada (S65, causa ainda não achada)**. Desde 28/12: 9,5 h sem ela e nenhuma trava, 18,6 h
+> com ela e uma. O usuário liberou provocar a trava ("Pode provocar", 31/12). **Agora:** marcas da placa na nossa lista do fim do quadro (`VICTORY_MARKS=own`) e repetir os
+> quadros guardados sem o jogo, com e sem os passes 11 a 13. **Aberto:** 20 quadros reais com a geração ligada (hoje 17 a 19, 14 na loja), as paradas a caminho da loja e na
+> chegada (S14; falta uma rodada que valha para decidir os 4 leitores), as mãos nas paradas longas (S61).
 
 > **28/12, 18:55: resultado das três rodadas da next214 (otimizada da `87c2dae68`).** Sem trava, placa certa. **O conserto do cabelo (D-101) não resolve no jogo:**
 > 7 estouros com ele e 7 sem. **Quadros reais: 19,2 na cela e no corredor, 12,7 na chegada à loja, 15,5 na loja:** os 20 não estão seguros. O que falta
